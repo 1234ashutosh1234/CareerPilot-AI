@@ -7,7 +7,17 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { apiClient, tokenStorage } from '../../lib/api';
+import { QueryClientContext } from '@tanstack/react-query';
+import {
+  AUTH_ACCESS_TOKEN_KEY,
+  AUTH_BROADCAST_CHANNEL_NAME,
+  AUTH_REFRESH_TOKEN_KEY,
+  apiClient,
+  broadcastAuthEvent,
+  getAuthTabId,
+  tokenStorage,
+  type AuthSyncMessage,
+} from '../../lib/api';
 import type { UserResponse } from '../../types/api';
 
 interface AuthContextValue {
@@ -22,13 +32,21 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const queryClient = useContext(QueryClientContext);
   const [user, setUser] = useState<UserResponse | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+
+  const clearLocalAuthState = useCallback(() => {
+    tokenStorage.clear();
+    queryClient?.clear();
+    setUser(null);
+  }, [queryClient]);
 
   const hydrateSession = useCallback(async () => {
     const token = tokenStorage.getAccessToken();
     const refreshToken = tokenStorage.getRefreshToken();
     if (!token && !refreshToken) {
+      setUser(null);
       setIsLoading(false);
       return;
     }
@@ -36,22 +54,77 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const currentUser = await apiClient.getMe();
       setUser(currentUser);
     } catch {
-      tokenStorage.clear();
-      setUser(null);
+      clearLocalAuthState();
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [clearLocalAuthState]);
 
   useEffect(() => {
     void hydrateSession();
   }, [hydrateSession]);
+
+  useEffect(() => {
+    const currentTabId = getAuthTabId();
+    let channel: BroadcastChannel | null = null;
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME);
+        channel.onmessage = (event: MessageEvent<AuthSyncMessage>) => {
+          const message = event.data;
+          if (!message || message.sourceTabId === currentTabId) {
+            return;
+          }
+          if (message.type === 'LOGOUT') {
+            clearLocalAuthState();
+            return;
+          }
+          if (message.type === 'TOKEN_REFRESHED' || message.type === 'LOGIN') {
+            tokenStorage.setTokens(message.tokens);
+            if (message.type === 'LOGIN') {
+              void hydrateSession();
+            }
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        event.key !== null &&
+        event.key !== AUTH_ACCESS_TOKEN_KEY &&
+        event.key !== AUTH_REFRESH_TOKEN_KEY
+      ) {
+        return;
+      }
+      const hasAnyToken =
+        Boolean(tokenStorage.getAccessToken()) || Boolean(tokenStorage.getRefreshToken());
+      if (!hasAnyToken) {
+        queryClient?.clear();
+        setUser(null);
+        return;
+      }
+      if (event.newValue && !event.oldValue) {
+        void hydrateSession();
+      }
+    };
+
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      channel?.close();
+    };
+  }, [clearLocalAuthState, hydrateSession, queryClient]);
 
   const login = useCallback(async (email: string, password: string) => {
     const tokens = await apiClient.login({ email, password });
     tokenStorage.setTokens(tokens);
     const currentUser = await apiClient.getMe();
     setUser(currentUser);
+    broadcastAuthEvent({ type: 'LOGIN', tokens });
   }, []);
 
   const register = useCallback(
@@ -65,14 +138,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(() => {
     const refreshToken = tokenStorage.getRefreshToken();
     const accessToken = tokenStorage.getAccessToken();
-    tokenStorage.clear();
-    setUser(null);
+    clearLocalAuthState();
+    broadcastAuthEvent({ type: 'LOGOUT' });
     if (refreshToken || accessToken) {
       void apiClient.logout(refreshToken, accessToken).catch(() => {
         // Local session is already cleared; ignore network errors during server revocation.
       });
     }
-  }, []);
+  }, [clearLocalAuthState]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

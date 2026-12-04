@@ -6,7 +6,7 @@ import { App } from './App';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
 import { ProfileEditor } from './features/profile/ProfileEditor';
 import { ResumesPage } from './features/resumes/ResumesPage';
-import { apiClient, tokenStorage, uploadResumeWithProgress } from './lib/api';
+import { apiClient, AUTH_REFRESH_TOKEN_KEY, tokenStorage, uploadResumeWithProgress } from './lib/api';
 import type { CandidateProfile } from './types/api';
 
 const mockProfile: CandidateProfile = {
@@ -451,5 +451,246 @@ describe('CareerPilot AI Frontend', () => {
     expect(logoutCalls[0].body).toBe(JSON.stringify({ refresh_token: 'active-refresh' }));
     expect(tokenStorage.getAccessToken()).toBeNull();
     expect(tokenStorage.getRefreshToken()).toBeNull();
+  });
+
+  it('coordinates simultaneous 401 refresh across two tabs using Web Locks without duplicate refresh calls', async () => {
+    tokenStorage.setTokens({
+      access_token: 'expired-access',
+      refresh_token: 'refresh-1',
+      token_type: 'bearer',
+      expires_in: 1800,
+    });
+
+    let lockChain: Promise<unknown> = Promise.resolve();
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      locks: {
+        request: async <T,>(_name: string, cb: () => Promise<T>): Promise<T> => {
+          const prev = lockChain;
+          let release!: () => void;
+          lockChain = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          await prev;
+          try {
+            return await cb();
+          } finally {
+            release();
+          }
+        },
+      },
+    });
+
+    vi.resetModules();
+    const tab1 = await import('./lib/api');
+    vi.resetModules();
+    const tab2 = await import('./lib/api');
+    expect(tab1.getAuthTabId()).not.toBe(tab2.getAuthTabId());
+
+    const refreshTokensSent: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        const parsed = JSON.parse(String(init?.body || '{}')) as { refresh_token?: string };
+        refreshTokensSent.push(parsed.refresh_token || '');
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(
+          JSON.stringify({
+            access_token: 'fresh-access-tab1',
+            refresh_token: 'refresh-2',
+            token_type: 'bearer',
+            expires_in: 1800,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (headers.get('Authorization') !== 'Bearer fresh-access-tab1') {
+        return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
+      }
+      if (url.endsWith('/api/v1/profile')) {
+        return new Response(JSON.stringify(mockProfile), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/resumes')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const [profile, resumes] = await Promise.all([
+      tab1.apiClient.getProfile(),
+      tab2.apiClient.listResumes(),
+    ]);
+
+    expect(profile.full_name).toBe('Priya Sharma');
+    expect(resumes).toEqual([]);
+    expect(refreshTokensSent).toEqual(['refresh-1']);
+    expect(tokenStorage.getRefreshToken()).toBe('refresh-2');
+  });
+
+  it('falls back to localStorage lease lock across tabs when Web Locks API is unavailable', async () => {
+    tokenStorage.setTokens({
+      access_token: 'expired-access',
+      refresh_token: 'refresh-1',
+      token_type: 'bearer',
+      expires_in: 1800,
+    });
+
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      locks: undefined,
+    });
+
+    vi.resetModules();
+    const tab1 = await import('./lib/api');
+    vi.resetModules();
+    const tab2 = await import('./lib/api');
+
+    let refreshCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({
+            access_token: 'fresh-access-fallback',
+            refresh_token: 'refresh-fallback-2',
+            token_type: 'bearer',
+            expires_in: 1800,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (headers.get('Authorization') !== 'Bearer fresh-access-fallback') {
+        return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
+      }
+      if (url.endsWith('/api/v1/profile')) {
+        return new Response(JSON.stringify(mockProfile), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/resumes')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const [profile, resumes] = await Promise.all([
+      tab1.apiClient.getProfile(),
+      tab2.apiClient.listResumes(),
+    ]);
+
+    expect(profile.full_name).toBe('Priya Sharma');
+    expect(resumes).toEqual([]);
+    expect(refreshCount).toBe(1);
+    localStorage.clear();
+  });
+
+  it('synchronizes logout across tabs via BroadcastChannel and storage events', async () => {
+    const channelsByName = new Map<string, Set<MockBroadcastChannel>>();
+    class MockBroadcastChannel {
+      name: string;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+
+      constructor(name: string) {
+        this.name = name;
+        const set = channelsByName.get(name) ?? new Set<MockBroadcastChannel>();
+        set.add(this);
+        channelsByName.set(name, set);
+      }
+
+      postMessage(data: unknown) {
+        for (const peer of channelsByName.get(this.name) ?? []) {
+          if (peer !== this && peer.onmessage) {
+            peer.onmessage(new MessageEvent('message', { data }));
+          }
+        }
+      }
+
+      close() {
+        channelsByName.get(this.name)?.delete(this);
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+
+    tokenStorage.setTokens({
+      access_token: 'active-access',
+      refresh_token: 'active-refresh',
+      token_type: 'bearer',
+      expires_in: 1800,
+    });
+
+    let logoutPostCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'u-1',
+              email: 'ada@example.com',
+              full_name: 'Ada Lovelace',
+              role: 'candidate',
+              is_active: true,
+              is_verified: false,
+              created_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/logout')) {
+        logoutPostCount += 1;
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(['profile'], mockProfile);
+
+    function SessionViewer() {
+      const { user } = useAuth();
+      return <span>{user ? user.email : 'signed-out'}</span>;
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <SessionViewer />
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('ada@example.com')).toBeInTheDocument();
+
+    // Simulate another tab broadcasting LOGOUT
+    const remoteChannel = new MockBroadcastChannel('careerpilot_auth');
+    remoteChannel.postMessage({ type: 'LOGOUT', sourceTabId: 'remote-tab-123' });
+
+    await waitFor(() => {
+      expect(screen.getByText('signed-out')).toBeInTheDocument();
+    });
+    expect(tokenStorage.getAccessToken()).toBeNull();
+    expect(queryClient.getQueryData(['profile'])).toBeUndefined();
+    expect(logoutPostCount).toBe(0);
+
+    // Also ensure storage event clearing tokens triggers sign-out cleanly
+    tokenStorage.setTokens({
+      access_token: 'active-access-2',
+      refresh_token: 'active-refresh-2',
+      token_type: 'bearer',
+      expires_in: 1800,
+    });
+    tokenStorage.clear();
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: AUTH_REFRESH_TOKEN_KEY,
+        oldValue: 'active-refresh-2',
+        newValue: null,
+      }),
+    );
+    expect(screen.getByText('signed-out')).toBeInTheDocument();
   });
 });

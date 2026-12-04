@@ -17,6 +17,47 @@ const API_PREFIX = `${API_BASE_URL}/api/v1`;
 
 const ACCESS_TOKEN_KEY = 'careerpilot_access_token';
 const REFRESH_TOKEN_KEY = 'careerpilot_refresh_token';
+const REFRESH_LOCK_KEY = 'careerpilot.auth.refresh_lock';
+const AUTH_REFRESH_LOCK_NAME = 'careerpilot_auth_refresh';
+export const AUTH_BROADCAST_CHANNEL_NAME = 'careerpilot_auth';
+export const AUTH_ACCESS_TOKEN_KEY = ACCESS_TOKEN_KEY;
+export const AUTH_REFRESH_TOKEN_KEY = REFRESH_TOKEN_KEY;
+
+const TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab_${Math.random().toString(36).slice(2)}`;
+
+export function getAuthTabId(): string {
+  return TAB_ID;
+}
+
+export type AuthSyncMessage =
+  | {
+      type: 'TOKEN_REFRESHED' | 'LOGIN';
+      tokens: TokenResponse;
+      sourceTabId: string;
+    }
+  | {
+      type: 'LOGOUT';
+      sourceTabId: string;
+    };
+
+export function broadcastAuthEvent(
+  event: { type: 'TOKEN_REFRESHED' | 'LOGIN'; tokens: TokenResponse } | { type: 'LOGOUT' },
+): void {
+  if (typeof BroadcastChannel === 'undefined') {
+    return;
+  }
+  try {
+    const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL_NAME);
+    const payload: AuthSyncMessage = { ...event, sourceTabId: TAB_ID };
+    channel.postMessage(payload);
+    channel.close();
+  } catch {
+    // Ignore BroadcastChannel failures in restricted environments.
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -51,32 +92,130 @@ export const tokenStorage = {
 };
 
 let refreshPromise: Promise<string | null> | null = null;
+const LOCK_LEASE_MS = 10_000;
+const LOCK_WAIT_TIMEOUT_MS = 8_000;
+const LOCK_POLL_MS = 40;
 
-async function refreshAccessToken(): Promise<string | null> {
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+interface RefreshLockLease {
+  owner: string;
+  expiresAt: number;
+}
+
+function readRefreshLock(): RefreshLockLease | null {
+  try {
+    const raw = localStorage.getItem(REFRESH_LOCK_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RefreshLockLease>;
+    if (typeof parsed.owner === 'string' && typeof parsed.expiresAt === 'number') {
+      return { owner: parsed.owner, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // Corrupted lock entry is treated as expired/absent.
+  }
+  return null;
+}
+
+async function withLocalStorageRefreshLock(
+  fn: () => Promise<string | null>,
+): Promise<string | null> {
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  let acquired = false;
+
+  while (Date.now() < deadline) {
+    const existing = readRefreshLock();
+    if (existing && existing.expiresAt > Date.now() && existing.owner !== TAB_ID) {
+      await delay(LOCK_POLL_MS);
+      continue;
+    }
+
+    const lease: RefreshLockLease = {
+      owner: TAB_ID,
+      expiresAt: Date.now() + LOCK_LEASE_MS,
+    };
+    try {
+      localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify(lease));
+    } catch {
+      // Storage unavailable: proceed without cross-tab lock rather than blocking login.
+      return fn();
+    }
+
+    // Brief yield to resolve same-tick races between tabs sharing storage.
+    await delay(5);
+    const confirmed = readRefreshLock();
+    if (confirmed?.owner === TAB_ID) {
+      acquired = true;
+      break;
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      const current = readRefreshLock();
+      if (current?.owner === TAB_ID) {
+        localStorage.removeItem(REFRESH_LOCK_KEY);
+      }
+    }
+  }
+}
+
+async function withCrossTabRefreshLock(
+  fn: () => Promise<string | null>,
+): Promise<string | null> {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request(AUTH_REFRESH_LOCK_NAME, fn);
+  }
+  return withLocalStorageRefreshLock(fn);
+}
+
+export async function refreshAccessToken(
+  failedAccessToken?: string | null,
+): Promise<string | null> {
   const refreshToken = tokenStorage.getRefreshToken();
   if (!refreshToken) return null;
 
   if (!refreshPromise) {
-    refreshPromise = (async () => {
+    refreshPromise = withCrossTabRefreshLock(async () => {
       try {
+        const latestRefresh = tokenStorage.getRefreshToken();
+        const latestAccess = tokenStorage.getAccessToken();
+        if (!latestRefresh) {
+          return null;
+        }
+        // Another tab already rotated tokens while we waited on the lock.
+        if (failedAccessToken && latestAccess && latestAccess !== failedAccessToken) {
+          return latestAccess;
+        }
+
         const res = await fetch(`${API_PREFIX}/auth/refresh`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: refreshToken }),
+          body: JSON.stringify({ refresh_token: latestRefresh }),
         });
         if (!res.ok) {
-          tokenStorage.clear();
+          if (res.status !== 429 && res.status < 500) {
+            tokenStorage.clear();
+            broadcastAuthEvent({ type: 'LOGOUT' });
+          }
           return null;
         }
         const tokens = (await res.json()) as TokenResponse;
         tokenStorage.setTokens(tokens);
+        broadcastAuthEvent({ type: 'TOKEN_REFRESHED', tokens });
         return tokens.access_token;
       } catch {
         return null;
       } finally {
         refreshPromise = null;
       }
-    })();
+    });
   }
 
   return refreshPromise;
@@ -102,8 +241,11 @@ async function request<T>(
     headers,
   });
 
+  const usedToken =
+    headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ?? token;
+
   if (response.status === 401 && retryOnUnauthorized && tokenStorage.getRefreshToken()) {
-    const nextToken = await refreshAccessToken();
+    const nextToken = await refreshAccessToken(usedToken);
     if (nextToken) {
       headers.set('Authorization', `Bearer ${nextToken}`);
       return request<T>(path, { ...options, headers }, false);
@@ -202,11 +344,12 @@ export async function uploadResumeWithProgress(
     onProgress?: (percent: number) => void;
   } = {},
 ): Promise<ResumeDetail> {
+  const initialToken = tokenStorage.getAccessToken();
   try {
-    return await sendUploadXhr(file, options, tokenStorage.getAccessToken());
+    return await sendUploadXhr(file, options, initialToken);
   } catch (err) {
     if (err instanceof ApiError && err.status === 401 && tokenStorage.getRefreshToken()) {
-      const nextToken = await refreshAccessToken();
+      const nextToken = await refreshAccessToken(initialToken);
       if (nextToken) {
         return sendUploadXhr(file, options, nextToken);
       }
@@ -222,7 +365,7 @@ async function fetchDownloadBlob(id: string, retryOnUnauthorized = true): Promis
   });
 
   if (res.status === 401 && retryOnUnauthorized && tokenStorage.getRefreshToken()) {
-    const nextToken = await refreshAccessToken();
+    const nextToken = await refreshAccessToken(token);
     if (nextToken) {
       return fetchDownloadBlob(id, false);
     }
