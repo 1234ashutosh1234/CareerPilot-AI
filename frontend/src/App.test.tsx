@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -667,7 +667,9 @@ describe('CareerPilot AI Frontend', () => {
 
     // Simulate another tab broadcasting LOGOUT
     const remoteChannel = new MockBroadcastChannel('careerpilot_auth');
-    remoteChannel.postMessage({ type: 'LOGOUT', sourceTabId: 'remote-tab-123' });
+    act(() => {
+      remoteChannel.postMessage({ type: 'LOGOUT', sourceTabId: 'remote-tab-123' });
+    });
 
     await waitFor(() => {
       expect(screen.getByText('signed-out')).toBeInTheDocument();
@@ -684,13 +686,192 @@ describe('CareerPilot AI Frontend', () => {
       expires_in: 1800,
     });
     tokenStorage.clear();
-    window.dispatchEvent(
-      new StorageEvent('storage', {
-        key: AUTH_REFRESH_TOKEN_KEY,
-        oldValue: 'active-refresh-2',
-        newValue: null,
-      }),
-    );
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: AUTH_REFRESH_TOKEN_KEY,
+          oldValue: 'active-refresh-2',
+          newValue: null,
+        }),
+      );
+    });
     expect(screen.getByText('signed-out')).toBeInTheDocument();
+  });
+
+  it('edits all extended ProfileEditor fields without duplicate DOM IDs and preserves metadata on partial updates', async () => {
+    const richProfile: CandidateProfile = {
+      ...mockProfile,
+      headline: 'Senior Backend Engineer',
+      work_authorization: 'US Citizen',
+      target_roles: ['Staff Backend Engineer'],
+      desired_salary_min: 140000,
+      desired_salary_currency: 'USD',
+      contact_details: {
+        ...mockProfile.contact_details,
+        portfolio: 'https://priya.dev',
+      },
+      education: [
+        {
+          institution: 'NIT',
+          degree: 'B.Tech',
+          field_of_study: 'CS',
+          graduation_year: 2025,
+          cgpa: '9.1/10',
+          location: 'Trichy',
+          evidence_text: 'NIT B.Tech CS 9.1',
+          source_section: 'education',
+        },
+        {
+          institution: 'Stanford',
+          degree: 'MS',
+          field_of_study: 'AI',
+          graduation_year: 2027,
+          cgpa: '4.0/4.0',
+          location: 'Palo Alto',
+        },
+      ],
+      experience: [
+        {
+          company: 'Scale Systems',
+          role: 'Backend Engineer',
+          start_date: '2025-07',
+          end_date: 'Present',
+          location: 'Remote',
+          is_internship: false,
+          bullets: ['Designed distributed rate limiter'],
+          evidence_text: 'Scale Systems Backend Engineer',
+          source_section: 'experience',
+        },
+      ],
+      certifications: [
+        {
+          name: 'AWS Solutions Architect',
+          issuer: 'Amazon',
+          year: '2025',
+          evidence_text: 'AWS SA 2025',
+          source_section: 'certifications',
+        },
+      ],
+      achievements: [
+        {
+          title: 'ICPC Regionalist',
+          description: 'Top 5% regional finish',
+          evidence_text: 'ICPC Regionalist',
+          source_section: 'achievements',
+        },
+      ],
+      links: { scholar: 'https://scholar.example.com/priya' },
+    };
+
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/profile') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        capturedPayloads.push(body);
+        return Promise.resolve(
+          new Response(JSON.stringify({ ...richProfile, ...body }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const queryClient = new QueryClient();
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <ProfileEditor profile={richProfile} />
+      </QueryClientProvider>,
+    );
+
+    // Every DOM element id must be unique even across repeated Education & Experience rows
+    const ids = Array.from(container.querySelectorAll('[id]')).map((el) => el.getAttribute('id'));
+    expect(ids.length).toBeGreaterThan(15);
+    expect(new Set(ids).size).toBe(ids.length);
+
+    // Edit new scalar & career preference fields
+    fireEvent.change(screen.getByLabelText('Headline'), {
+      target: { value: 'Principal Distributed Systems Engineer' },
+    });
+    fireEvent.change(screen.getByLabelText('Portfolio / Website'), {
+      target: { value: 'https://priya-systems.dev' },
+    });
+    fireEvent.change(screen.getByLabelText('Remote Preference'), {
+      target: { value: 'remote' },
+    });
+    fireEvent.change(screen.getByLabelText('Target Roles (comma-separated)'), {
+      target: { value: 'Principal Engineer, Staff Backend Engineer' },
+    });
+    fireEvent.change(screen.getByLabelText('Minimum Desired Salary'), {
+      target: { value: '180000' },
+    });
+    fireEvent.change(screen.getByLabelText('Salary Currency'), {
+      target: { value: 'eur' },
+    });
+
+    // Remove the FIRST education item (NIT) and ensure Stanford remains intact (stable keys)
+    const removeEduButtons = screen.getAllByRole('button', { name: 'Remove education entry' });
+    expect(removeEduButtons).toHaveLength(2);
+    fireEvent.click(removeEduButtons[0]);
+    expect(screen.queryByDisplayValue('NIT')).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue('Stanford')).toBeInTheDocument();
+
+    // Add a new certification and fill it
+    fireEvent.click(screen.getByRole('button', { name: 'Add Certification' }));
+    const certNameInputs = screen.getAllByLabelText('Certification Name');
+    fireEvent.change(certNameInputs[1], { target: { value: 'CKA' } });
+
+    // Edit project link and bullets
+    fireEvent.change(screen.getByLabelText('Project Link'), {
+      target: { value: 'https://github.com/priya/careerpilot' },
+    });
+    fireEvent.change(screen.getByLabelText('Project Bullets (one per line)'), {
+      target: { value: 'Parsed PDF/DOCX cleanly\n\nIndexed chunks in pgvector' },
+    });
+
+    fireEvent.click(screen.getAllByRole('button', { name: /save profile/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
+    });
+
+    expect(capturedPayloads).toHaveLength(1);
+    const saved = capturedPayloads[0];
+    expect(saved.headline).toBe('Principal Distributed Systems Engineer');
+    expect(saved.remote_preference).toBe('remote');
+    expect(saved.work_authorization).toBe('US Citizen');
+    expect(saved.target_roles).toEqual(['Principal Engineer', 'Staff Backend Engineer']);
+    expect(saved.desired_salary_min).toBe(180000);
+    expect(saved.desired_salary_currency).toBe('EUR');
+    expect((saved.contact_details as Record<string, unknown>).portfolio).toBe(
+      'https://priya-systems.dev',
+    );
+    expect(saved.links).toBeUndefined();
+    expect((saved.education as Array<Record<string, unknown>>).map((e) => e.institution)).toEqual([
+      'Stanford',
+    ]);
+    expect((saved.experience as Array<Record<string, unknown>>)[0]).toMatchObject({
+      company: 'Scale Systems',
+      is_internship: false,
+      evidence_text: 'Scale Systems Backend Engineer',
+      source_section: 'experience',
+    });
+    expect((saved.certifications as Array<Record<string, unknown>>)[0]).toMatchObject({
+      name: 'AWS Solutions Architect',
+      evidence_text: 'AWS SA 2025',
+    });
+    expect((saved.certifications as Array<Record<string, unknown>>)[1]).toMatchObject({
+      name: 'CKA',
+    });
+    expect((saved.achievements as Array<Record<string, unknown>>)[0]).toMatchObject({
+      title: 'ICPC Regionalist',
+      evidence_text: 'ICPC Regionalist',
+    });
+    expect((saved.projects as Array<Record<string, unknown>>)[0]).toMatchObject({
+      link: 'https://github.com/priya/careerpilot',
+      bullets: ['Parsed PDF/DOCX cleanly', 'Indexed chunks in pgvector'],
+    });
   });
 });

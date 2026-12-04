@@ -1,14 +1,16 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, Save, Trash2 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { ApiError, apiClient } from '../../lib/api';
 import type {
+  AchievementItem,
   CandidateProfile,
   CandidateProfileUpdate,
+  CertificationItem,
   EducationItem,
   ExperienceItem,
   ProjectItem,
@@ -18,6 +20,22 @@ interface ProfileEditorProps {
   profile: CandidateProfile;
 }
 
+interface KeyedItem<T> {
+  _key: string;
+  data: T;
+}
+
+let clientKeyCounter = 0;
+
+function nextClientKey(): string {
+  clientKeyCounter += 1;
+  return `profile-item-${clientKeyCounter}`;
+}
+
+function toKeyedList<T>(items: T[] | null | undefined): KeyedItem<T>[] {
+  return (items ?? []).map((data) => ({ _key: nextClientKey(), data }));
+}
+
 function splitCommaList(value: string): string[] {
   return value
     .split(',')
@@ -25,10 +43,136 @@ function splitCommaList(value: string): string[] {
     .filter(Boolean);
 }
 
+function cleanBullets(bullets: string[]): string[] {
+  return bullets.map((item) => item.trim()).filter(Boolean);
+}
+
+interface ExperienceSectionProps {
+  title: string;
+  subtitle: string;
+  emptyText: string;
+  addButtonLabel: string;
+  defaultIsInternship: boolean;
+  items: KeyedItem<ExperienceItem>[];
+  onAdd: () => void;
+  onRemove: (key: string) => void;
+  onUpdate: (key: string, patch: Partial<ExperienceItem>) => void;
+}
+
+function ExperienceSection({
+  title,
+  subtitle,
+  emptyText,
+  addButtonLabel,
+  items,
+  onAdd,
+  onRemove,
+  onUpdate,
+}: ExperienceSectionProps) {
+  const baseId = useId();
+  return (
+    <Card
+      title={title}
+      subtitle={subtitle}
+      action={
+        <Button type="button" variant="secondary" onClick={onAdd}>
+          <Plus className="h-4 w-4" />
+          {addButtonLabel}
+        </Button>
+      }
+    >
+      <div className="space-y-4">
+        {items.length === 0 && <p className="text-sm text-slate-400">{emptyText}</p>}
+        {items.map((entry) => {
+          const exp = entry.data;
+          const bulletsId = `${baseId}-${entry._key}-bullets`;
+          const internId = `${baseId}-${entry._key}-intern`;
+          return (
+            <div
+              key={entry._key}
+              className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+            >
+              <div className="flex items-center justify-between">
+                <Badge tone="accent">{exp.is_internship ? 'Internship' : 'Full-Time / Role'}</Badge>
+                <button
+                  type="button"
+                  onClick={() => onRemove(entry._key)}
+                  className="text-slate-400 hover:text-rose-400"
+                  aria-label={`Remove ${exp.is_internship ? 'internship' : 'experience'} entry`}
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <Input
+                  label="Role"
+                  value={exp.role ?? ''}
+                  onChange={(e) => onUpdate(entry._key, { role: e.target.value || null })}
+                />
+                <Input
+                  label="Company"
+                  value={exp.company}
+                  onChange={(e) => onUpdate(entry._key, { company: e.target.value })}
+                />
+                <Input
+                  label="Work Location"
+                  value={exp.location ?? ''}
+                  onChange={(e) => onUpdate(entry._key, { location: e.target.value || null })}
+                />
+                <Input
+                  label="Start Date"
+                  value={exp.start_date ?? ''}
+                  placeholder="2023-06"
+                  onChange={(e) => onUpdate(entry._key, { start_date: e.target.value || null })}
+                />
+                <Input
+                  label="End Date"
+                  value={exp.end_date ?? ''}
+                  placeholder="Present"
+                  onChange={(e) => onUpdate(entry._key, { end_date: e.target.value || null })}
+                />
+                <div className="flex items-end pb-2">
+                  <label
+                    htmlFor={internId}
+                    className="inline-flex cursor-pointer items-center gap-2 text-sm text-slate-200"
+                  >
+                    <input
+                      id={internId}
+                      type="checkbox"
+                      checked={exp.is_internship}
+                      onChange={(e) => onUpdate(entry._key, { is_internship: e.target.checked })}
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-500 focus:ring-indigo-400"
+                    />
+                    Internship role
+                  </label>
+                </div>
+              </div>
+              <div>
+                <label htmlFor={bulletsId} className="mb-1.5 block text-sm font-medium text-slate-200">
+                  Bullets (one per line)
+                </label>
+                <textarea
+                  id={bulletsId}
+                  rows={3}
+                  value={exp.bullets.join('\n')}
+                  onChange={(e) => onUpdate(entry._key, { bullets: e.target.value.split('\n') })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-400 focus:outline-none"
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
 export function ProfileEditor({ profile }: ProfileEditorProps) {
   const queryClient = useQueryClient();
+  const fieldIdPrefix = useId();
 
   const [fullName, setFullName] = useState(profile.full_name ?? '');
+  const [headline, setHeadline] = useState(profile.headline ?? '');
   const [email, setEmail] = useState(profile.contact_details?.email ?? '');
   const [phone, setPhone] = useState(profile.contact_details?.phone ?? '');
   const [location, setLocation] = useState(
@@ -36,6 +180,18 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
   );
   const [linkedin, setLinkedin] = useState(profile.contact_details?.linkedin ?? '');
   const [github, setGithub] = useState(profile.contact_details?.github ?? '');
+  const [portfolio, setPortfolio] = useState(profile.contact_details?.portfolio ?? '');
+  const [remotePreference, setRemotePreference] = useState(profile.remote_preference ?? 'hybrid');
+  const [workAuthorization, setWorkAuthorization] = useState(profile.work_authorization ?? '');
+  const [targetRolesText, setTargetRolesText] = useState((profile.target_roles ?? []).join(', '));
+  const [desiredSalaryMin, setDesiredSalaryMin] = useState(
+    profile.desired_salary_min !== null && profile.desired_salary_min !== undefined
+      ? String(profile.desired_salary_min)
+      : '',
+  );
+  const [desiredSalaryCurrency, setDesiredSalaryCurrency] = useState(
+    profile.desired_salary_currency ?? 'USD',
+  );
   const [graduationYear, setGraduationYear] = useState(
     profile.graduation_year ? String(profile.graduation_year) : '',
   );
@@ -47,22 +203,46 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
   const [databasesText, setDatabasesText] = useState(profile.databases.join(', '));
   const [aiMlText, setAiMlText] = useState(profile.ai_ml_skills.join(', '));
 
-  const [education, setEducation] = useState<EducationItem[]>(profile.education ?? []);
-  const [internships, setInternships] = useState<ExperienceItem[]>(
-    profile.internship_experience ?? [],
+  const [education, setEducation] = useState<KeyedItem<EducationItem>[]>(() =>
+    toKeyedList(profile.education),
   );
-  const [projects, setProjects] = useState<ProjectItem[]>(profile.projects ?? []);
+  const [experience, setExperience] = useState<KeyedItem<ExperienceItem>[]>(() =>
+    toKeyedList(profile.experience),
+  );
+  const [internships, setInternships] = useState<KeyedItem<ExperienceItem>[]>(() =>
+    toKeyedList(profile.internship_experience),
+  );
+  const [projects, setProjects] = useState<KeyedItem<ProjectItem>[]>(() =>
+    toKeyedList(profile.projects),
+  );
+  const [certifications, setCertifications] = useState<KeyedItem<CertificationItem>[]>(() =>
+    toKeyedList(profile.certifications),
+  );
+  const [achievements, setAchievements] = useState<KeyedItem<AchievementItem>[]>(() =>
+    toKeyedList(profile.achievements),
+  );
 
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   useEffect(() => {
     setFullName(profile.full_name ?? '');
+    setHeadline(profile.headline ?? '');
     setEmail(profile.contact_details?.email ?? '');
     setPhone(profile.contact_details?.phone ?? '');
     setLocation(profile.location ?? profile.contact_details?.location ?? '');
     setLinkedin(profile.contact_details?.linkedin ?? '');
     setGithub(profile.contact_details?.github ?? '');
+    setPortfolio(profile.contact_details?.portfolio ?? '');
+    setRemotePreference(profile.remote_preference ?? 'hybrid');
+    setWorkAuthorization(profile.work_authorization ?? '');
+    setTargetRolesText((profile.target_roles ?? []).join(', '));
+    setDesiredSalaryMin(
+      profile.desired_salary_min !== null && profile.desired_salary_min !== undefined
+        ? String(profile.desired_salary_min)
+        : '',
+    );
+    setDesiredSalaryCurrency(profile.desired_salary_currency ?? 'USD');
     setGraduationYear(profile.graduation_year ? String(profile.graduation_year) : '');
     setCgpa(profile.cgpa ?? '');
     setSummary(profile.summary ?? '');
@@ -70,9 +250,12 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
     setFrameworksText((profile.frameworks ?? []).join(', '));
     setDatabasesText((profile.databases ?? []).join(', '));
     setAiMlText((profile.ai_ml_skills ?? []).join(', '));
-    setEducation(profile.education ?? []);
-    setInternships(profile.internship_experience ?? []);
-    setProjects(profile.projects ?? []);
+    setEducation(toKeyedList(profile.education));
+    setExperience(toKeyedList(profile.experience));
+    setInternships(toKeyedList(profile.internship_experience));
+    setProjects(toKeyedList(profile.projects));
+    setCertifications(toKeyedList(profile.certifications));
+    setAchievements(toKeyedList(profile.achievements));
   }, [profile]);
 
   const saveMutation = useMutation({
@@ -89,15 +272,41 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
     },
   });
 
+  function updateKeyedItem<T>(
+    setter: React.Dispatch<React.SetStateAction<KeyedItem<T>[]>>,
+    key: string,
+    patch: Partial<T>,
+  ) {
+    setter((prev) =>
+      prev.map((entry) => (entry._key === key ? { ...entry, data: { ...entry.data, ...patch } } : entry)),
+    );
+  }
+
   function handleSave(e: FormEvent) {
     e.preventDefault();
     setSavedBanner(null);
     setErrorBanner(null);
 
     const parsedYear = graduationYear.trim() ? Number(graduationYear.trim()) : null;
+    const parsedSalary = desiredSalaryMin.trim() ? Number(desiredSalaryMin.trim()) : null;
+    const sanitizeExperience = (list: KeyedItem<ExperienceItem>[]): ExperienceItem[] =>
+      list.map(({ data }) => ({
+        ...data,
+        bullets: cleanBullets(data.bullets),
+      }));
+
     saveMutation.mutate({
       full_name: fullName.trim() || null,
+      headline: headline.trim() || null,
       location: location.trim() || null,
+      remote_preference: remotePreference.trim() || 'hybrid',
+      work_authorization: workAuthorization.trim() || null,
+      target_roles: splitCommaList(targetRolesText),
+      desired_salary_min:
+        parsedSalary !== null && Number.isFinite(parsedSalary) && parsedSalary >= 0
+          ? Math.trunc(parsedSalary)
+          : null,
+      desired_salary_currency: (desiredSalaryCurrency.trim() || 'USD').toUpperCase().slice(0, 10),
       summary: summary.trim() || null,
       graduation_year: parsedYear && !Number.isNaN(parsedYear) ? parsedYear : null,
       cgpa: cgpa.trim() || null,
@@ -107,17 +316,26 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
         location: location.trim() || null,
         linkedin: linkedin.trim() || null,
         github: github.trim() || null,
-        portfolio: profile.contact_details?.portfolio ?? null,
+        portfolio: portfolio.trim() || null,
       },
       programming_languages: splitCommaList(languagesText),
       frameworks: splitCommaList(frameworksText),
       databases: splitCommaList(databasesText),
       ai_ml_skills: splitCommaList(aiMlText),
-      education,
-      internship_experience: internships,
-      projects,
+      education: education.map(({ data }) => data),
+      experience: sanitizeExperience(experience),
+      internship_experience: sanitizeExperience(internships),
+      projects: projects.map(({ data }) => ({
+        ...data,
+        bullets: cleanBullets(data.bullets),
+      })),
+      certifications: certifications.map(({ data }) => data),
+      achievements: achievements.map(({ data }) => data),
     });
   }
+
+  const remotePrefId = `${fieldIdPrefix}-remote-preference`;
+  const summaryId = `${fieldIdPrefix}-summary`;
 
   return (
     <form onSubmit={handleSave} className="space-y-6">
@@ -152,6 +370,12 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
             value={fullName}
             onChange={(e) => setFullName(e.target.value)}
             placeholder="Priya Sharma"
+          />
+          <Input
+            label="Headline"
+            value={headline}
+            onChange={(e) => setHeadline(e.target.value)}
+            placeholder="Backend & AI Systems Engineer"
           />
           <Input
             label="Contact Email"
@@ -197,10 +421,62 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
             onChange={(e) => setGithub(e.target.value)}
             placeholder="github.com/username"
           />
+          <Input
+            label="Portfolio / Website"
+            value={portfolio}
+            onChange={(e) => setPortfolio(e.target.value)}
+            placeholder="https://priya.dev"
+          />
+          <div className="space-y-1.5">
+            <label htmlFor={remotePrefId} className="block text-sm font-medium text-slate-200">
+              Remote Preference
+            </label>
+            <select
+              id={remotePrefId}
+              value={remotePreference}
+              onChange={(e) => setRemotePreference(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+            >
+              <option value="hybrid">Hybrid</option>
+              <option value="remote">Remote</option>
+              <option value="onsite">Onsite</option>
+            </select>
+          </div>
+          <Input
+            label="Work Authorization"
+            value={workAuthorization}
+            onChange={(e) => setWorkAuthorization(e.target.value)}
+            placeholder="US Citizen / India / Visa details"
+          />
+          <Input
+            label="Target Roles (comma-separated)"
+            value={targetRolesText}
+            onChange={(e) => setTargetRolesText(e.target.value)}
+            placeholder="Backend Engineer, ML Engineer"
+          />
+          <Input
+            label="Minimum Desired Salary"
+            type="number"
+            min={0}
+            value={desiredSalaryMin}
+            onChange={(e) => setDesiredSalaryMin(e.target.value)}
+            placeholder="120000"
+          />
+          <Input
+            label="Salary Currency"
+            value={desiredSalaryCurrency}
+            onChange={(e) => setDesiredSalaryCurrency(e.target.value)}
+            placeholder="USD"
+            maxLength={10}
+          />
         </div>
+
         <div className="mt-4">
-          <label className="mb-1.5 block text-sm font-medium text-slate-200">Summary</label>
+          <label htmlFor={summaryId} className="mb-1.5 block text-sm font-medium text-slate-200">
+            Summary
+          </label>
           <textarea
+            id={summaryId}
             rows={3}
             value={summary}
             onChange={(e) => setSummary(e.target.value)}
@@ -241,7 +517,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
 
       <Card
         title="Education Editor"
-        subtitle="Institutions, degrees, graduation years, and CGPA"
+        subtitle="Institutions, degrees, fields of study, graduation years, and CGPA"
         action={
           <Button
             type="button"
@@ -249,7 +525,17 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
             onClick={() =>
               setEducation((prev) => [
                 ...prev,
-                { institution: '', degree: '', field_of_study: null, graduation_year: null, cgpa: null },
+                {
+                  _key: nextClientKey(),
+                  data: {
+                    institution: '',
+                    degree: '',
+                    field_of_study: null,
+                    graduation_year: null,
+                    cgpa: null,
+                    location: null,
+                  },
+                },
               ])
             }
           >
@@ -262,183 +548,140 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
           {education.length === 0 && (
             <p className="text-sm text-slate-400">No education entries extracted yet.</p>
           )}
-          {education.map((edu, idx) => (
-            <div
-              key={idx}
-              className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <Badge tone="neutral">Education #{idx + 1}</Badge>
-                <button
-                  type="button"
-                  onClick={() => setEducation((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-rose-400"
-                  aria-label="Remove education entry"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+          {education.map((entry, idx) => {
+            const edu = entry.data;
+            return (
+              <div
+                key={entry._key}
+                className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <Badge tone="neutral">Education #{idx + 1}</Badge>
+                  <button
+                    type="button"
+                    onClick={() => setEducation((prev) => prev.filter((item) => item._key !== entry._key))}
+                    className="text-slate-400 hover:text-rose-400"
+                    aria-label="Remove education entry"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <Input
+                    label="Institution"
+                    value={edu.institution}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, { institution: e.target.value })
+                    }
+                  />
+                  <Input
+                    label="Degree"
+                    value={edu.degree ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, { degree: e.target.value || null })
+                    }
+                  />
+                  <Input
+                    label="Field of Study"
+                    value={edu.field_of_study ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, {
+                        field_of_study: e.target.value || null,
+                      })
+                    }
+                  />
+                  <Input
+                    label="Graduation Year"
+                    type="number"
+                    value={edu.graduation_year ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, {
+                        graduation_year: e.target.value ? Number(e.target.value) : null,
+                      })
+                    }
+                  />
+                  <Input
+                    label="CGPA"
+                    value={edu.cgpa ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, { cgpa: e.target.value || null })
+                    }
+                  />
+                  <Input
+                    label="Campus Location"
+                    value={edu.location ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, {
+                        location: e.target.value || null,
+                      })
+                    }
+                  />
+                </div>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <Input
-                  label="Institution"
-                  value={edu.institution}
-                  onChange={(e) =>
-                    setEducation((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, institution: e.target.value } : item,
-                      ),
-                    )
-                  }
-                />
-                <Input
-                  label="Degree"
-                  value={edu.degree ?? ''}
-                  onChange={(e) =>
-                    setEducation((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, degree: e.target.value || null } : item,
-                      ),
-                    )
-                  }
-                />
-                <Input
-                  label="Graduation Year"
-                  type="number"
-                  value={edu.graduation_year ?? ''}
-                  onChange={(e) =>
-                    setEducation((prev) =>
-                      prev.map((item, i) =>
-                        i === idx
-                          ? {
-                              ...item,
-                              graduation_year: e.target.value ? Number(e.target.value) : null,
-                            }
-                          : item,
-                      ),
-                    )
-                  }
-                />
-                <Input
-                  label="CGPA"
-                  value={edu.cgpa ?? ''}
-                  onChange={(e) =>
-                    setEducation((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, cgpa: e.target.value || null } : item,
-                      ),
-                    )
-                  }
-                />
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Card>
 
-      <Card
-        title="Experience & Internships Editor"
-        subtitle="Internship and professional experience with source bullets"
-        action={
-          <Button
-            type="button"
-            variant="secondary"
-            onClick={() =>
-              setInternships((prev) => [
-                ...prev,
-                {
-                  company: '',
-                  role: '',
-                  start_date: null,
-                  end_date: null,
-                  location: null,
-                  is_internship: true,
-                  bullets: [],
-                },
-              ])
-            }
-          >
-            <Plus className="h-4 w-4" />
-            Add Experience
-          </Button>
+      <ExperienceSection
+        title="Full-Time Experience Editor"
+        subtitle="Full-time and professional work history with verified bullets"
+        emptyText="No full-time work experience added yet."
+        addButtonLabel="Add Work Experience"
+        defaultIsInternship={false}
+        items={experience}
+        onAdd={() =>
+          setExperience((prev) => [
+            ...prev,
+            {
+              _key: nextClientKey(),
+              data: {
+                company: '',
+                role: '',
+                start_date: null,
+                end_date: null,
+                location: null,
+                is_internship: false,
+                bullets: [],
+              },
+            },
+          ])
         }
-      >
-        <div className="space-y-4">
-          {internships.length === 0 && (
-            <p className="text-sm text-slate-400">No internship or work experience extracted yet.</p>
-          )}
-          {internships.map((exp, idx) => (
-            <div
-              key={idx}
-              className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <Badge tone="accent">{exp.is_internship ? 'Internship' : 'Experience'}</Badge>
-                <button
-                  type="button"
-                  onClick={() => setInternships((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-rose-400"
-                  aria-label="Remove experience entry"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Input
-                  label="Role"
-                  value={exp.role ?? ''}
-                  onChange={(e) =>
-                    setInternships((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, role: e.target.value || null } : item,
-                      ),
-                    )
-                  }
-                />
-                <Input
-                  label="Company"
-                  value={exp.company}
-                  onChange={(e) =>
-                    setInternships((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, company: e.target.value } : item,
-                      ),
-                    )
-                  }
-                />
-              </div>
-              <div>
-                <label className="mb-1.5 block text-sm font-medium text-slate-200">
-                  Bullets (one per line)
-                </label>
-                <textarea
-                  rows={3}
-                  value={exp.bullets.join('\n')}
-                  onChange={(e) =>
-                    setInternships((prev) =>
-                      prev.map((item, i) =>
-                        i === idx
-                          ? {
-                              ...item,
-                              bullets: e.target.value
-                                .split('\n')
-                                .map((b) => b.trim())
-                                .filter(Boolean),
-                            }
-                          : item,
-                      ),
-                    )
-                  }
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-400 focus:outline-none"
-                />
-              </div>
-            </div>
-          ))}
-        </div>
-      </Card>
+        onRemove={(key) => setExperience((prev) => prev.filter((item) => item._key !== key))}
+        onUpdate={(key, patch) => updateKeyedItem(setExperience, key, patch)}
+      />
+
+      <ExperienceSection
+        title="Internships Editor"
+        subtitle="Internship experience with dates, locations, and verified bullets"
+        emptyText="No internship experience extracted yet."
+        addButtonLabel="Add Internship"
+        defaultIsInternship
+        items={internships}
+        onAdd={() =>
+          setInternships((prev) => [
+            ...prev,
+            {
+              _key: nextClientKey(),
+              data: {
+                company: '',
+                role: '',
+                start_date: null,
+                end_date: null,
+                location: null,
+                is_internship: true,
+                bullets: [],
+              },
+            },
+          ])
+        }
+        onRemove={(key) => setInternships((prev) => prev.filter((item) => item._key !== key))}
+        onUpdate={(key, patch) => updateKeyedItem(setInternships, key, patch)}
+      />
 
       <Card
         title="Projects Editor"
-        subtitle="Technical projects and technologies used"
+        subtitle="Technical projects, repositories, technologies, and highlights"
         action={
           <Button
             type="button"
@@ -446,7 +689,16 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
             onClick={() =>
               setProjects((prev) => [
                 ...prev,
-                { name: '', description: null, technologies: [], link: null, bullets: [] },
+                {
+                  _key: nextClientKey(),
+                  data: {
+                    name: '',
+                    description: null,
+                    technologies: [],
+                    link: null,
+                    bullets: [],
+                  },
+                },
               ])
             }
           >
@@ -459,57 +711,229 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
           {projects.length === 0 && (
             <p className="text-sm text-slate-400">No projects extracted yet.</p>
           )}
-          {projects.map((proj, idx) => (
-            <div
-              key={idx}
-              className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <Badge tone="neutral">Project #{idx + 1}</Badge>
-                <button
-                  type="button"
-                  onClick={() => setProjects((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-rose-400"
-                  aria-label="Remove project"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+          {projects.map((entry, idx) => {
+            const proj = entry.data;
+            const projBulletsId = `${fieldIdPrefix}-${entry._key}-proj-bullets`;
+            return (
+              <div
+                key={entry._key}
+                className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <Badge tone="neutral">Project #{idx + 1}</Badge>
+                  <button
+                    type="button"
+                    onClick={() => setProjects((prev) => prev.filter((item) => item._key !== entry._key))}
+                    className="text-slate-400 hover:text-rose-400"
+                    aria-label="Remove project"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <Input
+                    label="Project Name"
+                    value={proj.name}
+                    onChange={(e) => updateKeyedItem(setProjects, entry._key, { name: e.target.value })}
+                  />
+                  <Input
+                    label="Technologies (comma-separated)"
+                    value={proj.technologies.join(', ')}
+                    onChange={(e) =>
+                      updateKeyedItem(setProjects, entry._key, {
+                        technologies: splitCommaList(e.target.value),
+                      })
+                    }
+                  />
+                  <Input
+                    label="Project Link"
+                    value={proj.link ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setProjects, entry._key, { link: e.target.value || null })
+                    }
+                    placeholder="https://github.com/..."
+                  />
+                </div>
                 <Input
-                  label="Project Name"
-                  value={proj.name}
+                  label="Description"
+                  value={proj.description ?? ''}
                   onChange={(e) =>
-                    setProjects((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
-                    )
+                    updateKeyedItem(setProjects, entry._key, {
+                      description: e.target.value || null,
+                    })
                   }
                 />
-                <Input
-                  label="Technologies (comma-separated)"
-                  value={proj.technologies.join(', ')}
-                  onChange={(e) =>
-                    setProjects((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, technologies: splitCommaList(e.target.value) } : item,
-                      ),
-                    )
-                  }
-                />
+                <div>
+                  <label
+                    htmlFor={projBulletsId}
+                    className="mb-1.5 block text-sm font-medium text-slate-200"
+                  >
+                    Project Bullets (one per line)
+                  </label>
+                  <textarea
+                    id={projBulletsId}
+                    rows={3}
+                    value={proj.bullets.join('\n')}
+                    onChange={(e) =>
+                      updateKeyedItem(setProjects, entry._key, {
+                        bullets: e.target.value.split('\n'),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3.5 py-2 text-sm text-slate-100 focus:border-indigo-400 focus:outline-none"
+                  />
+                </div>
               </div>
-              <Input
-                label="Description"
-                value={proj.description ?? ''}
-                onChange={(e) =>
-                  setProjects((prev) =>
-                    prev.map((item, i) =>
-                      i === idx ? { ...item, description: e.target.value || null } : item,
-                    ),
-                  )
-                }
-              />
-            </div>
-          ))}
+            );
+          })}
+        </div>
+      </Card>
+
+      <Card
+        title="Certifications Editor"
+        subtitle="Professional certifications, issuing organizations, and years"
+        action={
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() =>
+              setCertifications((prev) => [
+                ...prev,
+                {
+                  _key: nextClientKey(),
+                  data: { name: '', issuer: null, year: null },
+                },
+              ])
+            }
+          >
+            <Plus className="h-4 w-4" />
+            Add Certification
+          </Button>
+        }
+      >
+        <div className="space-y-4">
+          {certifications.length === 0 && (
+            <p className="text-sm text-slate-400">No certifications added yet.</p>
+          )}
+          {certifications.map((entry, idx) => {
+            const cert = entry.data;
+            return (
+              <div
+                key={entry._key}
+                className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <Badge tone="neutral">Certification #{idx + 1}</Badge>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCertifications((prev) => prev.filter((item) => item._key !== entry._key))
+                    }
+                    className="text-slate-400 hover:text-rose-400"
+                    aria-label="Remove certification"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Input
+                    label="Certification Name"
+                    value={cert.name}
+                    onChange={(e) =>
+                      updateKeyedItem(setCertifications, entry._key, { name: e.target.value })
+                    }
+                  />
+                  <Input
+                    label="Issuer"
+                    value={cert.issuer ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setCertifications, entry._key, {
+                        issuer: e.target.value || null,
+                      })
+                    }
+                  />
+                  <Input
+                    label="Year"
+                    value={cert.year ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setCertifications, entry._key, {
+                        year: e.target.value || null,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      <Card
+        title="Achievements Editor"
+        subtitle="Awards, publications, hackathon wins, and notable accomplishments"
+        action={
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() =>
+              setAchievements((prev) => [
+                ...prev,
+                {
+                  _key: nextClientKey(),
+                  data: { title: '', description: null },
+                },
+              ])
+            }
+          >
+            <Plus className="h-4 w-4" />
+            Add Achievement
+          </Button>
+        }
+      >
+        <div className="space-y-4">
+          {achievements.length === 0 && (
+            <p className="text-sm text-slate-400">No achievements added yet.</p>
+          )}
+          {achievements.map((entry, idx) => {
+            const ach = entry.data;
+            return (
+              <div
+                key={entry._key}
+                className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <Badge tone="neutral">Achievement #{idx + 1}</Badge>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAchievements((prev) => prev.filter((item) => item._key !== entry._key))
+                    }
+                    className="text-slate-400 hover:text-rose-400"
+                    aria-label="Remove achievement"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Input
+                    label="Achievement Title"
+                    value={ach.title}
+                    onChange={(e) =>
+                      updateKeyedItem(setAchievements, entry._key, { title: e.target.value })
+                    }
+                  />
+                  <Input
+                    label="Achievement Description"
+                    value={ach.description ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setAchievements, entry._key, {
+                        description: e.target.value || null,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </Card>
 
