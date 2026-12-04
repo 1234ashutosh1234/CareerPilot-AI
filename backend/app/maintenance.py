@@ -2,12 +2,11 @@
 
 import argparse
 import asyncio
-import sys
 from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import configure_windows_event_loop_policy, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.database.base import utc_now
 from app.database.session import async_session_factory, engine
@@ -110,8 +109,7 @@ async def _run_cli(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Synchronous CLI entrypoint with Windows Psycopg event-loop compatibility."""
     settings = get_settings()
-    if sys.platform == "win32" and "+psycopg" in settings.database_url:
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    configure_windows_event_loop_policy(settings.database_url)
     return asyncio.run(_run_cli(argv))
 
 

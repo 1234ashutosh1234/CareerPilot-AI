@@ -1,10 +1,33 @@
 """Application configuration loaded via Pydantic Settings."""
 
+import asyncio
+import ipaddress
+import sys
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_WEAK_SECRET_SUBSTRINGS = (
+    "dev-only-insecure",
+    "replace-with",
+    "changeme",
+    "change-before-production",
+    "example",
+    "secret-key",
+    "test-secret",
+)
+
+
+def configure_windows_event_loop_policy(database_url: str) -> None:
+    """Use SelectorEventLoop on Windows when Psycopg async driver is configured."""
+    if sys.platform == "win32" and "+psycopg" in database_url:
+        policy_cls = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+        if policy_cls is not None and not isinstance(
+            asyncio.get_event_loop_policy(), policy_cls
+        ):
+            asyncio.set_event_loop_policy(policy_cls())
 
 
 class Settings(BaseSettings):
@@ -20,6 +43,7 @@ class Settings(BaseSettings):
     app_name: str = "CareerPilot AI"
     app_env: Literal["development", "test", "staging", "production"] = "development"
     debug: bool = True
+    enable_api_docs: bool | None = None
     log_level: str = "INFO"
     api_v1_prefix: str = "/api/v1"
 
@@ -58,6 +82,12 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
+    cors_allow_methods: list[str] = Field(
+        default_factory=lambda: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    )
+    cors_allow_headers: list[str] = Field(
+        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID"]
+    )
 
     # Resume Storage & Limits
     max_resume_size_mb: int = 10
@@ -78,12 +108,56 @@ class Settings(BaseSettings):
     @field_validator("secret_key")
     @classmethod
     def validate_secret_key_for_prod(cls, value: str, info: object) -> str:
-        """Prevent default placeholder secret keys in staging or production."""
+        """Prevent placeholder, weak, or low-entropy secret keys in staging or production."""
         data = getattr(info, "data", {}) or {}
         app_env = data.get("app_env", "development")
-        if app_env in {"staging", "production"} and "dev-only-insecure" in value:
-            raise ValueError("SECRET_KEY must be set to a secure random value outside development")
+        if app_env in {"staging", "production"}:
+            lowered = value.lower()
+            if any(marker in lowered for marker in _WEAK_SECRET_SUBSTRINGS):
+                raise ValueError(
+                    "SECRET_KEY must be set to a secure random value outside development"
+                )
+            if len(value.strip()) < 32 or len(set(value)) < 12:
+                raise ValueError(
+                    "SECRET_KEY must have sufficient length (>=32) and entropy (>=12 unique chars) "
+                    "in staging or production"
+                )
         return value
+
+    @field_validator("trusted_proxy_ips")
+    @classmethod
+    def validate_trusted_proxy_ips(cls, entries: list[str]) -> list[str]:
+        """Validate trusted proxy IPs and CIDR ranges at configuration load."""
+        normalized: list[str] = []
+        for raw in entries:
+            candidate = raw.strip()
+            if not candidate:
+                continue
+            try:
+                net = ipaddress.ip_network(candidate, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid TRUSTED_PROXY_IPS entry: {candidate!r}") from exc
+            normalized.append(str(net))
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_production_cors(self) -> "Settings":
+        """Disallow insecure wildcard CORS settings in staging or production."""
+        if self.app_env in {"staging", "production"}:
+            if "*" in self.cors_origins:
+                raise ValueError("CORS_ORIGINS cannot contain '*' in staging or production")
+            if "*" in self.cors_allow_methods or "*" in self.cors_allow_headers:
+                raise ValueError(
+                    "CORS methods and headers cannot use wildcard '*' in staging or production"
+                )
+        return self
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        """Expose interactive OpenAPI docs in dev/test by default, disabled in staging/prod."""
+        if self.enable_api_docs is not None:
+            return self.enable_api_docs
+        return self.app_env not in {"staging", "production"}
 
     @property
     def max_resume_size_bytes(self) -> int:

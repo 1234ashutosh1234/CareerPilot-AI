@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_v1_router
-from app.core.config import get_settings
+from app.core.config import configure_windows_event_loop_policy, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
 from app.core.rate_limit import close_rate_limiter
@@ -33,18 +33,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Build and configure the FastAPI application instance."""
     settings = get_settings()
+    configure_windows_event_loop_policy(settings.database_url)
     configure_logging(
         log_level=settings.log_level,
         json_logs=settings.app_env in {"staging", "production"},
     )
 
+    docs_enabled = settings.api_docs_enabled
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
         description="AI-powered job search, grounded resume optimization, and career workflow API.",
-        openapi_url=f"{settings.api_v1_prefix}/openapi.json",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        openapi_url=f"{settings.api_v1_prefix}/openapi.json" if docs_enabled else None,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
         lifespan=lifespan,
     )
 
@@ -52,8 +54,9 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=settings.cors_allow_methods,
+        allow_headers=settings.cors_allow_headers,
+        expose_headers=["X-Request-ID", "Retry-After", "Content-Disposition"],
     )
 
     @app.middleware("http")
@@ -82,11 +85,13 @@ def create_app() -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     async def root() -> dict[str, str]:
-        return {
+        payload: dict[str, str] = {
             "service": settings.app_name,
-            "docs": "/docs",
             "health": f"{settings.api_v1_prefix}/health",
         }
+        if docs_enabled:
+            payload["docs"] = "/docs"
+        return payload
 
     return app
 
