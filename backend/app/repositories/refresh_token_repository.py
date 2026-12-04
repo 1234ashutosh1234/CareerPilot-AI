@@ -1,9 +1,9 @@
 """Repository for server-side refresh token tracking, rotation, and revocation."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.refresh_token import RefreshToken
@@ -111,3 +111,65 @@ class RefreshTokenRepository:
         )
         result = await self._session.execute(stmt)
         return int(getattr(result, "rowcount", 0) or 0)
+
+    async def delete_expired_and_revoked(
+        self,
+        *,
+        now: datetime,
+        retention_days: int,
+        batch_size: int = 1000,
+        dry_run: bool = False,
+    ) -> int:
+        """Delete stale expired/revoked tokens while preserving active-family reuse history."""
+        if retention_days < 0:
+            raise ValueError("retention_days must be non-negative")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        cutoff = now - timedelta(days=retention_days)
+        active_families_subq = (
+            select(RefreshToken.family_id)
+            .where(
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.expires_at > now,
+            )
+            .distinct()
+        )
+        eligible_filter = and_(
+            RefreshToken.expires_at < cutoff,
+            or_(
+                RefreshToken.revoked_at.is_(None),
+                RefreshToken.revoked_at < cutoff,
+            ),
+            ~RefreshToken.family_id.in_(active_families_subq),
+        )
+
+        if dry_run:
+            count_stmt = select(func.count(RefreshToken.id)).where(eligible_filter)
+            count_result = await self._session.execute(count_stmt)
+            return int(count_result.scalar_one() or 0)
+
+        total_deleted = 0
+        while True:
+            batch_ids_stmt = (
+                select(RefreshToken.id)
+                .where(eligible_filter)
+                .order_by(RefreshToken.expires_at.asc())
+                .limit(batch_size)
+            )
+            batch_ids_result = await self._session.execute(batch_ids_stmt)
+            batch_ids = list(batch_ids_result.scalars().all())
+            if not batch_ids:
+                break
+
+            del_stmt = (
+                delete(RefreshToken)
+                .where(RefreshToken.id.in_(batch_ids))
+                .execution_options(synchronize_session=False)
+            )
+            del_result = await self._session.execute(del_stmt)
+            total_deleted += int(getattr(del_result, "rowcount", 0) or len(batch_ids))
+            if len(batch_ids) < batch_size:
+                break
+
+        return total_deleted
