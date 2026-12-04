@@ -6,7 +6,15 @@ import { App } from './App';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
 import { ProfileEditor } from './features/profile/ProfileEditor';
 import { ResumesPage } from './features/resumes/ResumesPage';
-import { apiClient, AUTH_REFRESH_TOKEN_KEY, tokenStorage, uploadResumeWithProgress } from './lib/api';
+import {
+  AUTH_SESSION_EPOCH_KEY,
+  apiClient,
+  bumpAuthEpoch,
+  clearAuthEpoch,
+  configureRefreshLockForTests,
+  getCsrfToken,
+  uploadResumeWithProgress,
+} from './lib/api';
 import type { CandidateProfile } from './types/api';
 
 const mockProfile: CandidateProfile = {
@@ -74,28 +82,45 @@ const mockProfile: CandidateProfile = {
 
 describe('CareerPilot AI Frontend', () => {
   afterEach(() => {
-    tokenStorage.clear();
+    configureRefreshLockForTests();
+    clearAuthEpoch();
+    localStorage.clear();
+    document.cookie = 'cp_csrf=; Path=/; Max-Age=0';
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  it('renders login page for unauthenticated visitors', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          status: 'ok',
-          service: 'CareerPilot AI',
-          environment: 'test',
-          database: 'connected',
-          timestamp: new Date().toISOString(),
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+  it('renders login page for unauthenticated visitors and purges legacy localStorage tokens', async () => {
+    localStorage.setItem('careerpilot_access_token', 'legacy-jwt');
+    localStorage.setItem('careerpilot_refresh_token', 'legacy-refresh-jwt');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      expect(init?.credentials).toBe('include');
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { message: 'Not authenticated' } }), { status: 401 }),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            status: 'ok',
+            service: 'CareerPilot AI',
+            environment: 'test',
+            database: 'connected',
+            timestamp: new Date().toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    });
 
     render(<App />);
     expect(await screen.findByText('CareerPilot AI')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /sign in/i })).toBeInTheDocument();
+    expect(localStorage.getItem('careerpilot_access_token')).toBeNull();
+    expect(localStorage.getItem('careerpilot_refresh_token')).toBeNull();
   });
 
   it('renders ProfileEditor and saves updated profile fields via PUT /api/v1/profile', async () => {
@@ -237,36 +262,37 @@ describe('CareerPilot AI Frontend', () => {
     expect(screen.getByText(/Drag and drop your resume here/i)).toBeInTheDocument();
   });
 
-  it('deduplicates concurrent 401 refreshes and updates stored tokens', async () => {
-    tokenStorage.setTokens({
-      access_token: 'expired-access',
-      refresh_token: 'refresh-1',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
-
+  it('deduplicates concurrent 401 refreshes with HttpOnly cookie credentials and CSRF', async () => {
+    document.cookie = 'cp_csrf=csrf-token-1; Path=/';
+    let sessionFresh = false;
     let refreshCount = 0;
+
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const headers = new Headers(init?.headers);
-      const auth = headers.get('Authorization');
+      expect(init?.credentials).toBe('include');
 
       if (url.endsWith('/api/v1/auth/refresh')) {
+        expect(headers.get('X-CSRF-Token')).toBe('csrf-token-1');
         refreshCount += 1;
+        sessionFresh = true;
+        document.cookie = 'cp_csrf=csrf-token-2; Path=/';
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              access_token: 'fresh-access',
-              refresh_token: 'refresh-2',
-              token_type: 'bearer',
+              authenticated: true,
+              token_type: 'cookie',
               expires_in: 1800,
+              user: { id: 'u-1', email: 'priya@example.com', full_name: 'Priya Sharma' },
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           ),
         );
       }
-      if (auth !== 'Bearer fresh-access') {
-        return Promise.resolve(new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 }));
+      if (!sessionFresh) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 }),
+        );
       }
       if (url.endsWith('/api/v1/profile')) {
         return Promise.resolve(new Response(JSON.stringify(mockProfile), { status: 200 }));
@@ -281,36 +307,39 @@ describe('CareerPilot AI Frontend', () => {
     expect(profile.full_name).toBe('Priya Sharma');
     expect(resumes).toEqual([]);
     expect(refreshCount).toBe(1);
-    expect(tokenStorage.getAccessToken()).toBe('fresh-access');
-    expect(tokenStorage.getRefreshToken()).toBe('refresh-2');
+    expect(getCsrfToken()).toBe('csrf-token-2');
+    expect(localStorage.getItem('careerpilot_access_token')).toBeNull();
+    expect(localStorage.getItem('careerpilot_refresh_token')).toBeNull();
   });
 
-  it('refreshes 401 responses on resume download and XHR upload', async () => {
-    tokenStorage.setTokens({
-      access_token: 'expired-access',
-      refresh_token: 'refresh-1',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
+  it('refreshes 401 responses on resume download and XHR upload with withCredentials and X-CSRF-Token', async () => {
+    document.cookie = 'cp_csrf=csrf-dl-1; Path=/';
+    let sessionState: 'expired' | 'fresh-1' | 'expired-2' | 'fresh-2' = 'expired';
 
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const headers = new Headers(init?.headers);
+      expect(init?.credentials).toBe('include');
+
       if (url.endsWith('/api/v1/auth/refresh')) {
+        if (sessionState === 'expired') {
+          expect(headers.get('X-CSRF-Token')).toBe('csrf-dl-1');
+          sessionState = 'fresh-1';
+          document.cookie = 'cp_csrf=csrf-ul-2; Path=/';
+        } else {
+          expect(headers.get('X-CSRF-Token')).toBe('csrf-ul-2');
+          sessionState = 'fresh-2';
+          document.cookie = 'cp_csrf=csrf-ul-3; Path=/';
+        }
         return Promise.resolve(
           new Response(
-            JSON.stringify({
-              access_token: 'fresh-access',
-              refresh_token: 'refresh-2',
-              token_type: 'bearer',
-              expires_in: 1800,
-            }),
+            JSON.stringify({ authenticated: true, token_type: 'cookie', expires_in: 1800 }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           ),
         );
       }
       if (url.endsWith('/api/v1/resumes/res-1/download')) {
-        if (headers.get('Authorization') === 'Bearer fresh-access') {
+        if (sessionState === 'fresh-1') {
           return Promise.resolve(new Response('pdf-binary', { status: 200 }));
         }
         return Promise.resolve(new Response('{}', { status: 401 }));
@@ -320,34 +349,28 @@ describe('CareerPilot AI Frontend', () => {
 
     const blob = await apiClient.downloadResumeBlob('res-1');
     expect(blob.size).toBeGreaterThan(0);
-    expect(tokenStorage.getRefreshToken()).toBe('refresh-2');
 
-    // Now simulate an expired access token for uploadResumeWithProgress XHR retry
-    tokenStorage.setTokens({
-      access_token: 'expired-access-2',
-      refresh_token: 'refresh-2',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
-
-    const uploadCalls: string[] = [];
+    // Simulate expired access cookie for uploadResumeWithProgress XHR retry
+    sessionState = 'expired-2';
+    const uploadAttempts: Array<{ withCredentials: boolean; csrf: string | null }> = [];
     class MockXMLHttpRequest {
       status = 0;
       responseText = '';
+      withCredentials = false;
       upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
       onload: (() => void) | null = null;
       onerror: (() => void) | null = null;
-      private authHeader = '';
+      private csrfHeader: string | null = null;
 
       open() {}
       setRequestHeader(name: string, value: string) {
-        if (name === 'Authorization') {
-          this.authHeader = value;
+        if (name === 'X-CSRF-Token') {
+          this.csrfHeader = value;
         }
       }
       send() {
-        uploadCalls.push(this.authHeader);
-        if (this.authHeader === 'Bearer fresh-access') {
+        uploadAttempts.push({ withCredentials: this.withCredentials, csrf: this.csrfHeader });
+        if (sessionState === 'fresh-2' && this.withCredentials && this.csrfHeader === 'csrf-ul-3') {
           this.status = 201;
           this.responseText = JSON.stringify({
             id: 'res-2',
@@ -369,7 +392,9 @@ describe('CareerPilot AI Frontend', () => {
           });
         } else {
           this.status = 401;
-          this.responseText = JSON.stringify({ error: { code: 'AUTHENTICATION_ERROR', message: 'Expired' } });
+          this.responseText = JSON.stringify({
+            error: { code: 'AUTHENTICATION_ERROR', message: 'Expired' },
+          });
         }
         this.onload?.();
       }
@@ -380,22 +405,44 @@ describe('CareerPilot AI Frontend', () => {
       new File(['%PDF-1.4'], 'cv.pdf', { type: 'application/pdf' }),
     );
     expect(uploaded.id).toBe('res-2');
-    expect(uploadCalls).toEqual(['Bearer expired-access-2', 'Bearer fresh-access']);
+    expect(uploadAttempts).toEqual([
+      { withCredentials: true, csrf: 'csrf-ul-2' },
+      { withCredentials: true, csrf: 'csrf-ul-3' },
+    ]);
   });
 
-  it('revokes server session via POST /api/v1/auth/logout when logging out', async () => {
-    tokenStorage.setTokens({
-      access_token: 'active-access',
-      refresh_token: 'active-refresh',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
+  it('attaches X-CSRF-Token from cp_csrf cookie on state-changing requests and revokes session on logout', async () => {
+    document.cookie = 'cp_csrf=csrf-session-1; Path=/';
+    bumpAuthEpoch();
 
-    const logoutCalls: Array<{ url: string; body: string | null; auth: string | null }> = [];
+    const logoutCalls: Array<{
+      url: string;
+      credentials: RequestCredentials | undefined;
+      csrf: string | null;
+      auth: string | null;
+    }> = [];
+    const broadcastedPayloads: unknown[] = [];
+
+    class CapturingBroadcastChannel {
+      name: string;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor(name: string) {
+        this.name = name;
+      }
+      postMessage(data: unknown) {
+        broadcastedPayloads.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', CapturingBroadcastChannel);
+
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const headers = new Headers(init?.headers);
+      expect(init?.credentials).toBe('include');
+
       if (url.endsWith('/api/v1/auth/me')) {
+        expect(headers.has('X-CSRF-Token')).toBe(false);
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -411,13 +458,21 @@ describe('CareerPilot AI Frontend', () => {
           ),
         );
       }
+      if (url.endsWith('/api/v1/resumes/r-1') && init?.method === 'DELETE') {
+        expect(headers.get('X-CSRF-Token')).toBe('csrf-session-1');
+        return Promise.resolve(new Response(JSON.stringify({ message: 'Resume deleted' }), { status: 200 }));
+      }
       if (url.endsWith('/api/v1/auth/logout')) {
         logoutCalls.push({
           url,
-          body: typeof init?.body === 'string' ? init.body : null,
+          credentials: init?.credentials,
+          csrf: headers.get('X-CSRF-Token'),
           auth: headers.get('Authorization'),
         });
-        return Promise.resolve(new Response(JSON.stringify({ message: 'Logged out successfully' }), { status: 200 }));
+        document.cookie = 'cp_csrf=; Path=/; Max-Age=0';
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: 'Logged out successfully' }), { status: 200 }),
+        );
       }
       return Promise.resolve(new Response('{}', { status: 404 }));
     });
@@ -427,7 +482,7 @@ describe('CareerPilot AI Frontend', () => {
       return (
         <div>
           <span>{user ? user.email : 'signed-out'}</span>
-          <button type="button" onClick={logout}>
+          <button type="button" onClick={() => void logout()}>
             Trigger Logout
           </button>
         </div>
@@ -441,25 +496,37 @@ describe('CareerPilot AI Frontend', () => {
     );
 
     expect(await screen.findByText('ada@example.com')).toBeInTheDocument();
+    await apiClient.deleteResume('r-1');
+
     fireEvent.click(screen.getByRole('button', { name: 'Trigger Logout' }));
 
     await waitFor(() => {
       expect(screen.getByText('signed-out')).toBeInTheDocument();
       expect(logoutCalls).toHaveLength(1);
     });
-    expect(logoutCalls[0].auth).toBe('Bearer active-access');
-    expect(logoutCalls[0].body).toBe(JSON.stringify({ refresh_token: 'active-refresh' }));
-    expect(tokenStorage.getAccessToken()).toBeNull();
-    expect(tokenStorage.getRefreshToken()).toBeNull();
+    expect(logoutCalls[0].credentials).toBe('include');
+    expect(logoutCalls[0].csrf).toBe('csrf-session-1');
+    expect(logoutCalls[0].auth).toBeNull();
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBeNull();
+    expect(broadcastedPayloads).toContainEqual(expect.objectContaining({ type: 'LOGOUT' }));
+    expect(broadcastedPayloads.some((p) => JSON.stringify(p).includes('access_token'))).toBe(false);
+    expect(broadcastedPayloads.some((p) => JSON.stringify(p).includes('refresh_token'))).toBe(false);
   });
 
-  it('coordinates simultaneous 401 refresh across two tabs using Web Locks without duplicate refresh calls', async () => {
-    tokenStorage.setTokens({
-      access_token: 'expired-access',
-      refresh_token: 'refresh-1',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
+  it('coordinates simultaneous 401 refresh across two tabs using Web Locks without duplicate refresh calls or raw JWT broadcasts', async () => {
+    document.cookie = 'cp_csrf=csrf-tab-1; Path=/';
+    bumpAuthEpoch();
+    let cookieSessionFresh = false;
+    const broadcasted: Array<Record<string, unknown>> = [];
+
+    class TrackingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(data: Record<string, unknown>) {
+        broadcasted.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', TrackingBroadcastChannel);
 
     let lockChain: Promise<unknown> = Promise.resolve();
     vi.stubGlobal('navigator', {
@@ -487,25 +554,23 @@ describe('CareerPilot AI Frontend', () => {
     const tab2 = await import('./lib/api');
     expect(tab1.getAuthTabId()).not.toBe(tab2.getAuthTabId());
 
-    const refreshTokensSent: string[] = [];
+    let refreshCount = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const headers = new Headers(init?.headers);
+      expect(init?.credentials).toBe('include');
       if (url.endsWith('/api/v1/auth/refresh')) {
-        const parsed = JSON.parse(String(init?.body || '{}')) as { refresh_token?: string };
-        refreshTokensSent.push(parsed.refresh_token || '');
+        expect(headers.get('X-CSRF-Token')).toBe('csrf-tab-1');
+        refreshCount += 1;
         await new Promise((r) => setTimeout(r, 20));
+        cookieSessionFresh = true;
+        document.cookie = 'cp_csrf=csrf-tab-2; Path=/';
         return new Response(
-          JSON.stringify({
-            access_token: 'fresh-access-tab1',
-            refresh_token: 'refresh-2',
-            token_type: 'bearer',
-            expires_in: 1800,
-          }),
+          JSON.stringify({ authenticated: true, token_type: 'cookie', expires_in: 1800 }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (headers.get('Authorization') !== 'Bearer fresh-access-tab1') {
+      if (!cookieSessionFresh) {
         return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
       }
       if (url.endsWith('/api/v1/profile')) {
@@ -524,17 +589,19 @@ describe('CareerPilot AI Frontend', () => {
 
     expect(profile.full_name).toBe('Priya Sharma');
     expect(resumes).toEqual([]);
-    expect(refreshTokensSent).toEqual(['refresh-1']);
-    expect(tokenStorage.getRefreshToken()).toBe('refresh-2');
+    expect(refreshCount).toBe(1);
+    expect(broadcasted.length).toBeGreaterThanOrEqual(1);
+    for (const msg of broadcasted) {
+      expect(msg).not.toHaveProperty('tokens');
+      expect(msg).not.toHaveProperty('access_token');
+      expect(msg).not.toHaveProperty('refresh_token');
+    }
   });
 
   it('falls back to localStorage lease lock across tabs when Web Locks API is unavailable', async () => {
-    tokenStorage.setTokens({
-      access_token: 'expired-access',
-      refresh_token: 'refresh-1',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
+    document.cookie = 'cp_csrf=csrf-fb-1; Path=/';
+    bumpAuthEpoch();
+    let cookieSessionFresh = false;
 
     vi.stubGlobal('navigator', {
       ...navigator,
@@ -549,21 +616,18 @@ describe('CareerPilot AI Frontend', () => {
     let refreshCount = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
-      const headers = new Headers(init?.headers);
+      expect(init?.credentials).toBe('include');
       if (url.endsWith('/api/v1/auth/refresh')) {
         refreshCount += 1;
         await new Promise((r) => setTimeout(r, 25));
+        cookieSessionFresh = true;
+        document.cookie = 'cp_csrf=csrf-fb-2; Path=/';
         return new Response(
-          JSON.stringify({
-            access_token: 'fresh-access-fallback',
-            refresh_token: 'refresh-fallback-2',
-            token_type: 'bearer',
-            expires_in: 1800,
-          }),
+          JSON.stringify({ authenticated: true, token_type: 'cookie', expires_in: 1800 }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (headers.get('Authorization') !== 'Bearer fresh-access-fallback') {
+      if (!cookieSessionFresh) {
         return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
       }
       if (url.endsWith('/api/v1/profile')) {
@@ -613,13 +677,8 @@ describe('CareerPilot AI Frontend', () => {
     }
 
     vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
-
-    tokenStorage.setTokens({
-      access_token: 'active-access',
-      refresh_token: 'active-refresh',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
+    document.cookie = 'cp_csrf=csrf-sync-1; Path=/';
+    const initialEpoch = bumpAuthEpoch();
 
     let logoutPostCount = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
@@ -674,23 +733,16 @@ describe('CareerPilot AI Frontend', () => {
     await waitFor(() => {
       expect(screen.getByText('signed-out')).toBeInTheDocument();
     });
-    expect(tokenStorage.getAccessToken()).toBeNull();
     expect(queryClient.getQueryData(['profile'])).toBeUndefined();
     expect(logoutPostCount).toBe(0);
 
-    // Also ensure storage event clearing tokens triggers sign-out cleanly
-    tokenStorage.setTokens({
-      access_token: 'active-access-2',
-      refresh_token: 'active-refresh-2',
-      token_type: 'bearer',
-      expires_in: 1800,
-    });
-    tokenStorage.clear();
+    // Also ensure storage event clearing session epoch triggers sign-out cleanly
+    clearAuthEpoch();
     act(() => {
       window.dispatchEvent(
         new StorageEvent('storage', {
-          key: AUTH_REFRESH_TOKEN_KEY,
-          oldValue: 'active-refresh-2',
+          key: AUTH_SESSION_EPOCH_KEY,
+          oldValue: initialEpoch,
           newValue: null,
         }),
       );
@@ -873,5 +925,204 @@ describe('CareerPilot AI Frontend', () => {
       link: 'https://github.com/priya/careerpilot',
       bullets: ['Parsed PDF/DOCX cleanly', 'Indexed chunks in pgvector'],
     });
+  });
+
+  it('preserves authenticated state, shows error, and skips tab sync when logout returns 403 or fails on network', async () => {
+    document.cookie = 'cp_csrf=csrf-logout-err; Path=/';
+    const epoch = bumpAuthEpoch();
+    const broadcastedPayloads: unknown[] = [];
+
+    class CapturingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(data: unknown) {
+        broadcastedPayloads.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', CapturingBroadcastChannel);
+
+    let logoutMode: '403' | 'network' | '401' = '403';
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'u-1',
+              email: 'ada@example.com',
+              full_name: 'Ada Lovelace',
+              role: 'candidate',
+              is_active: true,
+              is_verified: false,
+              created_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/logout')) {
+        if (logoutMode === '403') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: { code: 'AUTHORIZATION_ERROR', message: 'Invalid or missing CSRF token' },
+              }),
+              { status: 403, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (logoutMode === 'network') {
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { code: 'AUTHENTICATION_ERROR', message: 'Expired' } }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    function LogoutErrorHarness() {
+      const { user, logout, logoutError } = useAuth();
+      return (
+        <div>
+          <span>{user ? user.email : 'signed-out'}</span>
+          {logoutError && <div role="alert">{logoutError}</div>}
+          <button type="button" onClick={() => void logout()}>
+            Sign Out
+          </button>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(['profile'], mockProfile);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <LogoutErrorHarness />
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('ada@example.com')).toBeInTheDocument();
+
+    // 1. 403 CSRF rejection preserves auth state, cache, epoch, shows error, and does not sync tabs
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/CSRF|security/i);
+    expect(screen.getByText('ada@example.com')).toBeInTheDocument();
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBe(epoch);
+    expect(queryClient.getQueryData(['profile'])).toEqual(mockProfile);
+    expect(broadcastedPayloads).toEqual([]);
+
+    // 2. Network error preserves auth state, cache, epoch, shows error, and does not sync tabs
+    logoutMode = 'network';
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/network error/i);
+    expect(screen.getByText('ada@example.com')).toBeInTheDocument();
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBe(epoch);
+    expect(queryClient.getQueryData(['profile'])).toEqual(mockProfile);
+    expect(broadcastedPayloads).toEqual([]);
+
+    // 3. Server 401 (confirmed invalid session + cookie cleanup) completes logout and syncs tabs
+    logoutMode = '401';
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    await waitFor(() => {
+      expect(screen.getByText('signed-out')).toBeInTheDocument();
+    });
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBeNull();
+    expect(broadcastedPayloads).toContainEqual(expect.objectContaining({ type: 'LOGOUT' }));
+  });
+
+  it('prevents duplicate refresh when one tab exceeds lock wait timeout and renews lock lease while refreshing', async () => {
+    document.cookie = 'cp_csrf=csrf-slow-1; Path=/';
+    bumpAuthEpoch();
+
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      locks: undefined,
+    });
+
+    vi.resetModules();
+    const tab1 = await import('./lib/api');
+    vi.resetModules();
+    const tab2 = await import('./lib/api');
+
+    // Configure tab1 with short lease (50ms) renewed by heartbeat while refresh runs 220ms,
+    // and configure tab2 with waitTimeoutMs (110ms) shorter than tab1's 220ms refresh.
+    tab1.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 400, pollMs: 15, verifyDelayMs: 5 });
+    tab2.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 110, pollMs: 15, verifyDelayMs: 5 });
+
+    let cookieSessionFresh = false;
+    let refreshCount = 0;
+    const broadcasted: unknown[] = [];
+
+    class CapturingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(data: unknown) {
+        broadcasted.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', CapturingBroadcastChannel);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      expect(init?.credentials).toBe('include');
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        await new Promise((r) => setTimeout(r, 220));
+        cookieSessionFresh = true;
+        document.cookie = 'cp_csrf=csrf-slow-2; Path=/';
+        return new Response(
+          JSON.stringify({ authenticated: true, token_type: 'cookie', expires_in: 1800 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (!cookieSessionFresh) {
+        return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
+      }
+      if (url.endsWith('/api/v1/profile')) {
+        return new Response(JSON.stringify(mockProfile), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/resumes')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const tab1Promise = tab1.apiClient.getProfile();
+    await new Promise((r) => setTimeout(r, 15));
+    const tab2Promise = tab2.apiClient.listResumes();
+
+    const [tab1Result, tab2Result] = await Promise.allSettled([tab1Promise, tab2Promise]);
+
+    // tab1's lease was renewed past 50ms -> tab1 succeeds; tab2 timed out at 110ms -> NEVER calls /auth/refresh
+    expect(tab1Result.status).toBe('fulfilled');
+    expect(tab2Result.status).toBe('rejected');
+    expect(refreshCount).toBe(1);
+    expect(broadcasted.some((msg) => (msg as { type?: string }).type === 'LOGOUT')).toBe(false);
+    expect(localStorage.getItem('careerpilot.auth.refresh_lock')).toBeNull();
+
+    // If a tab times out AFTER another tab updated the session epoch, it reuses the refreshed session
+    localStorage.setItem(
+      'careerpilot.auth.refresh_lock',
+      JSON.stringify({ owner: 'other-tab-busy', expiresAt: Date.now() + 5000 }),
+    );
+    tab2.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 25, pollMs: 10, verifyDelayMs: 5 });
+    const preRequestEpoch = localStorage.getItem(AUTH_SESSION_EPOCH_KEY);
+    // Simulate remote tab bumping epoch during tab2's request/wait window
+    setTimeout(() => {
+      tab1.bumpAuthEpoch();
+    }, 10);
+    const reused = await tab2.refreshAccessToken(preRequestEpoch);
+    expect(reused).toBe(true);
+    expect(refreshCount).toBe(1);
+
+    tab1.configureRefreshLockForTests();
+    tab2.configureRefreshLockForTests();
   });
 });

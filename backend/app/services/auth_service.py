@@ -1,5 +1,6 @@
 """Authentication and dashboard business services."""
 
+from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,6 +9,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AuthenticationError, AuthorizationError, ConflictError
 from app.core.security import (
     create_access_token,
+    create_csrf_token,
     decode_token,
     hash_password,
     hash_token_jti,
@@ -19,13 +21,23 @@ from app.repositories.refresh_token_repository import RefreshTokenRepository
 from app.repositories.user_repository import UserRepository
 from app.schemas.auth import (
     ActivityItemResponse,
+    AuthSessionResponse,
     DashboardSummaryResponse,
     LoginRequest,
     RegisterRequest,
-    TokenResponse,
     UserResponse,
 )
 from app.utils import utc_now
+
+
+@dataclass(frozen=True)
+class IssuedAuthSession:
+    """Internal issued session credentials bound to cookies by the HTTP layer."""
+
+    access_token: str
+    refresh_token: str
+    csrf_token: str
+    session: AuthSessionResponse
 
 
 class AuthService:
@@ -58,16 +70,18 @@ class AuthService:
         await self._session.refresh(user)
         return user
 
-    async def login(self, payload: LoginRequest, *, ip_address: str | None = None) -> TokenResponse:
-        """Authenticate a user by email and password and issue tracked JWT tokens."""
+    async def login(
+        self, payload: LoginRequest, *, ip_address: str | None = None
+    ) -> IssuedAuthSession:
+        """Authenticate a user by email and password and issue tracked JWT cookies."""
         user = await self._repo.get_by_email(payload.email)
         if user is None or not verify_password(payload.password, user.hashed_password):
             raise AuthenticationError("Incorrect email or password")
         if not user.is_active:
             raise AuthorizationError("User account is inactive")
 
-        issued_refresh = issue_refresh_token(str(user.id))
         family_id = uuid4()
+        issued_refresh = issue_refresh_token(str(user.id), family_id=str(family_id))
         await self._refresh_tokens.create(
             user_id=user.id,
             family_id=family_id,
@@ -83,11 +97,15 @@ class AuthService:
             ip_address=ip_address,
         )
         await self._session.commit()
-        return self._build_token_response(user, refresh_token=issued_refresh.token)
+        return self._build_issued_session(
+            user,
+            refresh_token=issued_refresh.token,
+            family_id=str(family_id),
+        )
 
     async def refresh_tokens(
         self, refresh_token: str, *, ip_address: str | None = None
-    ) -> TokenResponse:
+    ) -> IssuedAuthSession:
         """Atomically rotate a tracked refresh token and revoke the family on reuse."""
         payload = decode_token(refresh_token, expected_type="refresh")
         try:
@@ -107,7 +125,14 @@ class AuthService:
 
         now = utc_now()
         old_jti_hash = hash_token_jti(jti)
-        next_refresh = issue_refresh_token(str(user.id))
+        family_id_str = str(payload.get("fid") or "")
+        if not family_id_str:
+            precheck = await self._refresh_tokens.get_by_jti_hash(old_jti_hash)
+            if precheck is None:
+                raise AuthenticationError("Refresh token is not recognized")
+            family_id_str = str(precheck.family_id)
+
+        next_refresh = issue_refresh_token(str(user.id), family_id=family_id_str)
         next_jti_hash = hash_token_jti(next_refresh.jti)
 
         rotated = await self._refresh_tokens.mark_rotated_if_active(
@@ -131,7 +156,11 @@ class AuthService:
                 ip_address=ip_address,
             )
             await self._session.commit()
-            return self._build_token_response(user, refresh_token=next_refresh.token)
+            return self._build_issued_session(
+                user,
+                refresh_token=next_refresh.token,
+                family_id=str(rotated.family_id),
+            )
 
         existing = await self._refresh_tokens.get_by_jti_hash(old_jti_hash)
         if existing is None:
@@ -237,10 +266,27 @@ class AuthService:
         )
 
     @staticmethod
-    def _build_token_response(user: User, *, refresh_token: str) -> TokenResponse:
+    def _build_issued_session(
+        user: User,
+        *,
+        refresh_token: str,
+        family_id: str,
+    ) -> IssuedAuthSession:
         settings = get_settings()
-        return TokenResponse(
-            access_token=create_access_token(str(user.id), role=user.role),
+        access_token = create_access_token(
+            str(user.id),
+            role=user.role,
+            family_id=family_id,
+        )
+        csrf_token = create_csrf_token(user_id=str(user.id), family_id=family_id)
+        return IssuedAuthSession(
+            access_token=access_token,
             refresh_token=refresh_token,
-            expires_in=settings.access_token_expire_minutes * 60,
+            csrf_token=csrf_token,
+            session=AuthSessionResponse(
+                authenticated=True,
+                token_type="cookie",
+                expires_in=settings.access_token_expire_minutes * 60,
+                user=UserResponse.model_validate(user),
+            ),
         )

@@ -153,24 +153,29 @@ def _error_payload(
     return payload
 
 
+def build_app_exception_response(request: Request, exc: AppException) -> JSONResponse:
+    """Construct the canonical JSON error response for an AppException."""
+    headers: dict[str, str] = dict(exc.headers or {})
+    if exc.status_code == 401 and "WWW-Authenticate" not in headers:
+        headers["WWW-Authenticate"] = "Bearer"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=_error_payload(
+            request,
+            code=exc.code,
+            message=exc.message,
+            details=exc.details,
+        ),
+        headers=headers or None,
+    )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Register global exception handlers on the FastAPI application."""
 
     @app.exception_handler(AppException)
     async def handle_app_exception(request: Request, exc: AppException) -> JSONResponse:
-        headers: dict[str, str] = dict(exc.headers or {})
-        if exc.status_code == 401 and "WWW-Authenticate" not in headers:
-            headers["WWW-Authenticate"] = "Bearer"
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=_error_payload(
-                request,
-                code=exc.code,
-                message=exc.message,
-                details=exc.details,
-            ),
-            headers=headers or None,
-        )
+        return build_app_exception_response(request, exc)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_exception(

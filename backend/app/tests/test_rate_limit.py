@@ -179,7 +179,9 @@ async def test_auth_login_register_refresh_rate_limits_return_429_with_retry_aft
         headers={"X-Forwarded-For": "2.2.2.2"},
     )
     assert login_2.status_code == 200
-    refresh_token = login_2.json()["refresh_token"]
+    assert "access_token" not in login_2.json()
+    csrf_token = client.cookies.get("cp_csrf")
+    assert csrf_token
 
     login_3 = await client.post(
         "/api/v1/auth/login",
@@ -189,14 +191,23 @@ async def test_auth_login_register_refresh_rate_limits_return_429_with_retry_aft
     assert login_3.status_code == 429
     assert int(login_3.headers["Retry-After"]) >= 1
 
-    # Refresh: 2 allowed, 3rd returns 429
-    ref_1 = await client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token})
+    # Refresh: 2 allowed, 3rd returns 429 (cookies rotate cleanly)
+    ref_1 = await client.post(
+        "/api/v1/auth/refresh",
+        headers={"X-CSRF-Token": csrf_token},
+    )
     assert ref_1.status_code == 200
-    next_refresh = ref_1.json()["refresh_token"]
-    ref_2 = await client.post("/api/v1/auth/refresh", json={"refresh_token": next_refresh})
+    csrf_token = client.cookies.get("cp_csrf") or csrf_token
+    ref_2 = await client.post(
+        "/api/v1/auth/refresh",
+        headers={"X-CSRF-Token": csrf_token},
+    )
     assert ref_2.status_code == 200
-    third_refresh = ref_2.json()["refresh_token"]
-    ref_3 = await client.post("/api/v1/auth/refresh", json={"refresh_token": third_refresh})
+    csrf_token = client.cookies.get("cp_csrf") or csrf_token
+    ref_3 = await client.post(
+        "/api/v1/auth/refresh",
+        headers={"X-CSRF-Token": csrf_token},
+    )
     assert ref_3.status_code == 429
     assert int(ref_3.headers["Retry-After"]) >= 1
 
@@ -228,8 +239,9 @@ async def test_resume_upload_rate_limit_returns_429_with_retry_after(
         },
     )
     assert login.status_code == 200
-    access_token = login.json()["access_token"]
-    headers = {"Authorization": f"Bearer {access_token}"}
+    csrf_token = client.cookies.get("cp_csrf")
+    assert csrf_token
+    headers = {"X-CSRF-Token": csrf_token}
 
     buf = io.BytesIO()
     doc = Document()

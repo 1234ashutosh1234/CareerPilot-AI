@@ -1,5 +1,6 @@
 import type {
   ApiErrorEnvelope,
+  AuthSessionResponse,
   CandidateProfile,
   CandidateProfileUpdate,
   DashboardSummaryResponse,
@@ -7,7 +8,6 @@ import type {
   ResumeDetail,
   ResumeSearchResponse,
   ResumeSummary,
-  TokenResponse,
   UserResponse,
 } from '../types/api';
 
@@ -15,13 +15,16 @@ const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || '';
 const API_PREFIX = `${API_BASE_URL}/api/v1`;
 
-const ACCESS_TOKEN_KEY = 'careerpilot_access_token';
-const REFRESH_TOKEN_KEY = 'careerpilot_refresh_token';
+const LEGACY_ACCESS_TOKEN_KEY = 'careerpilot_access_token';
+const LEGACY_REFRESH_TOKEN_KEY = 'careerpilot_refresh_token';
 const REFRESH_LOCK_KEY = 'careerpilot.auth.refresh_lock';
 const AUTH_REFRESH_LOCK_NAME = 'careerpilot_auth_refresh';
+export const AUTH_SESSION_EPOCH_KEY = 'careerpilot.auth.session_epoch';
 export const AUTH_BROADCAST_CHANNEL_NAME = 'careerpilot_auth';
-export const AUTH_ACCESS_TOKEN_KEY = ACCESS_TOKEN_KEY;
-export const AUTH_REFRESH_TOKEN_KEY = REFRESH_TOKEN_KEY;
+export const CSRF_COOKIE_NAME = 'cp_csrf';
+export const CSRF_HEADER_NAME = 'X-CSRF-Token';
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const TAB_ID =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -35,7 +38,7 @@ export function getAuthTabId(): string {
 export type AuthSyncMessage =
   | {
       type: 'TOKEN_REFRESHED' | 'LOGIN';
-      tokens: TokenResponse;
+      epoch: string;
       sourceTabId: string;
     }
   | {
@@ -43,8 +46,66 @@ export type AuthSyncMessage =
       sourceTabId: string;
     };
 
+export function clearLegacyTokenStorage(): void {
+  try {
+    localStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY);
+    localStorage.removeItem(LEGACY_REFRESH_TOKEN_KEY);
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+}
+
+export function getCsrfToken(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) {
+    return null;
+  }
+  const cookies = document.cookie.split(';');
+  const prefix = `${CSRF_COOKIE_NAME}=`;
+  for (const rawCookie of cookies) {
+    const trimmed = rawCookie.trim();
+    if (trimmed.startsWith(prefix)) {
+      const value = trimmed.slice(prefix.length);
+      if (!value) {
+        return null;
+      }
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+export function getAuthEpoch(): string | null {
+  try {
+    return localStorage.getItem(AUTH_SESSION_EPOCH_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function bumpAuthEpoch(): string {
+  const next = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    localStorage.setItem(AUTH_SESSION_EPOCH_KEY, next);
+  } catch {
+    // Ignore storage access errors.
+  }
+  return next;
+}
+
+export function clearAuthEpoch(): void {
+  try {
+    localStorage.removeItem(AUTH_SESSION_EPOCH_KEY);
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
 export function broadcastAuthEvent(
-  event: { type: 'TOKEN_REFRESHED' | 'LOGIN'; tokens: TokenResponse } | { type: 'LOGOUT' },
+  event: { type: 'TOKEN_REFRESHED' | 'LOGIN'; epoch: string } | { type: 'LOGOUT' },
 ): void {
   if (typeof BroadcastChannel === 'undefined') {
     return;
@@ -78,23 +139,49 @@ export class ApiError extends Error {
   }
 }
 
-export const tokenStorage = {
-  getAccessToken: () => localStorage.getItem(ACCESS_TOKEN_KEY),
-  getRefreshToken: () => localStorage.getItem(REFRESH_TOKEN_KEY),
-  setTokens: (tokens: TokenResponse) => {
-    localStorage.setItem(ACCESS_TOKEN_KEY, tokens.access_token);
-    localStorage.setItem(REFRESH_TOKEN_KEY, tokens.refresh_token);
-  },
-  clear: () => {
-    localStorage.removeItem(ACCESS_TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
-  },
+function attachCsrfHeaderIfNeeded(headers: Headers, method?: string): void {
+  const normalizedMethod = (method || 'GET').toUpperCase();
+  if (!STATE_CHANGING_METHODS.has(normalizedMethod)) {
+    return;
+  }
+  if (!headers.has(CSRF_HEADER_NAME)) {
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      headers.set(CSRF_HEADER_NAME, csrfToken);
+    }
+  }
+}
+
+let refreshPromise: Promise<boolean> | null = null;
+const DEFAULT_LOCK_LEASE_MS = 10_000;
+const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 8_000;
+const DEFAULT_LOCK_POLL_MS = 40;
+const DEFAULT_LOCK_VERIFY_DELAY_MS = 5;
+
+export interface RefreshLockConfig {
+  leaseMs: number;
+  waitTimeoutMs: number;
+  pollMs: number;
+  verifyDelayMs: number;
+}
+
+let refreshLockConfig: RefreshLockConfig = {
+  leaseMs: DEFAULT_LOCK_LEASE_MS,
+  waitTimeoutMs: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+  pollMs: DEFAULT_LOCK_POLL_MS,
+  verifyDelayMs: DEFAULT_LOCK_VERIFY_DELAY_MS,
 };
 
-let refreshPromise: Promise<string | null> | null = null;
-const LOCK_LEASE_MS = 10_000;
-const LOCK_WAIT_TIMEOUT_MS = 8_000;
-const LOCK_POLL_MS = 40;
+export function configureRefreshLockForTests(overrides?: Partial<RefreshLockConfig>): void {
+  refreshLockConfig = {
+    leaseMs: overrides?.leaseMs ?? DEFAULT_LOCK_LEASE_MS,
+    waitTimeoutMs: overrides?.waitTimeoutMs ?? DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+    pollMs: overrides?.pollMs ?? DEFAULT_LOCK_POLL_MS,
+    verifyDelayMs: overrides?.verifyDelayMs ?? DEFAULT_LOCK_VERIFY_DELAY_MS,
+  };
+}
+
+let lockLeaseSequence = 0;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -121,100 +208,134 @@ function readRefreshLock(): RefreshLockLease | null {
   return null;
 }
 
+type LocalLockResult = { acquired: true; value: boolean } | { acquired: false };
+
 async function withLocalStorageRefreshLock(
-  fn: () => Promise<string | null>,
-): Promise<string | null> {
-  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  fn: () => Promise<boolean>,
+): Promise<LocalLockResult> {
+  const { leaseMs, waitTimeoutMs, pollMs, verifyDelayMs } = refreshLockConfig;
+  const ownerToken = `${TAB_ID}:${++lockLeaseSequence}`;
+  const deadline = Date.now() + waitTimeoutMs;
   let acquired = false;
 
   while (Date.now() < deadline) {
     const existing = readRefreshLock();
-    if (existing && existing.expiresAt > Date.now() && existing.owner !== TAB_ID) {
-      await delay(LOCK_POLL_MS);
+    if (existing && existing.expiresAt > Date.now() && existing.owner !== ownerToken) {
+      await delay(pollMs);
       continue;
     }
 
     const lease: RefreshLockLease = {
-      owner: TAB_ID,
-      expiresAt: Date.now() + LOCK_LEASE_MS,
+      owner: ownerToken,
+      expiresAt: Date.now() + leaseMs,
     };
     try {
       localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify(lease));
     } catch {
-      // Storage unavailable: proceed without cross-tab lock rather than blocking login.
-      return fn();
+      return { acquired: false };
     }
 
-    // Brief yield to resolve same-tick races between tabs sharing storage.
-    await delay(5);
+    await delay(verifyDelayMs);
     const confirmed = readRefreshLock();
-    if (confirmed?.owner === TAB_ID) {
+    if (confirmed?.owner === ownerToken && confirmed.expiresAt > Date.now()) {
       acquired = true;
       break;
     }
   }
 
-  try {
-    return await fn();
-  } finally {
-    if (acquired) {
+  if (!acquired) {
+    return { acquired: false };
+  }
+
+  const renewIntervalMs = Math.max(10, Math.floor(leaseMs / 3));
+  const renewTimer = setInterval(() => {
+    try {
       const current = readRefreshLock();
-      if (current?.owner === TAB_ID) {
+      if (current?.owner === ownerToken) {
+        const renewed: RefreshLockLease = {
+          owner: ownerToken,
+          expiresAt: Date.now() + leaseMs,
+        };
+        localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify(renewed));
+      }
+    } catch {
+      // Ignore transient storage errors during lease renewal.
+    }
+  }, renewIntervalMs);
+
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    clearInterval(renewTimer);
+    try {
+      const current = readRefreshLock();
+      if (current?.owner === ownerToken) {
         localStorage.removeItem(REFRESH_LOCK_KEY);
       }
+    } catch {
+      // Ignore storage cleanup failure.
     }
   }
 }
 
 async function withCrossTabRefreshLock(
-  fn: () => Promise<string | null>,
-): Promise<string | null> {
+  fn: () => Promise<boolean>,
+  failedAuthEpoch?: string | null,
+): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
     return navigator.locks.request(AUTH_REFRESH_LOCK_NAME, fn);
   }
-  return withLocalStorageRefreshLock(fn);
+  const result = await withLocalStorageRefreshLock(fn);
+  if (!result.acquired) {
+    const currentEpoch = getAuthEpoch();
+    return Boolean(getCsrfToken() && currentEpoch && currentEpoch !== failedAuthEpoch);
+  }
+  return result.value;
 }
 
 export async function refreshAccessToken(
-  failedAccessToken?: string | null,
-): Promise<string | null> {
-  const refreshToken = tokenStorage.getRefreshToken();
-  if (!refreshToken) return null;
+  failedAuthEpoch?: string | null,
+): Promise<boolean> {
+  if (!getCsrfToken()) {
+    return false;
+  }
 
   if (!refreshPromise) {
     refreshPromise = withCrossTabRefreshLock(async () => {
       try {
-        const latestRefresh = tokenStorage.getRefreshToken();
-        const latestAccess = tokenStorage.getAccessToken();
-        if (!latestRefresh) {
-          return null;
+        const csrfToken = getCsrfToken();
+        if (!csrfToken) {
+          return false;
         }
-        // Another tab already rotated tokens while we waited on the lock.
-        if (failedAccessToken && latestAccess && latestAccess !== failedAccessToken) {
-          return latestAccess;
+        const currentEpoch = getAuthEpoch();
+        // Another tab already rotated the HttpOnly cookie session while we waited.
+        if (currentEpoch && currentEpoch !== failedAuthEpoch) {
+          return true;
         }
+
+        const headers = new Headers({ 'Content-Type': 'application/json' });
+        headers.set(CSRF_HEADER_NAME, csrfToken);
 
         const res = await fetch(`${API_PREFIX}/auth/refresh`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: latestRefresh }),
+          credentials: 'include',
+          headers,
         });
         if (!res.ok) {
           if (res.status !== 429 && res.status < 500) {
-            tokenStorage.clear();
+            clearAuthEpoch();
             broadcastAuthEvent({ type: 'LOGOUT' });
           }
-          return null;
+          return false;
         }
-        const tokens = (await res.json()) as TokenResponse;
-        tokenStorage.setTokens(tokens);
-        broadcastAuthEvent({ type: 'TOKEN_REFRESHED', tokens });
-        return tokens.access_token;
+        const nextEpoch = bumpAuthEpoch();
+        broadcastAuthEvent({ type: 'TOKEN_REFRESHED', epoch: nextEpoch });
+        return true;
       } catch {
-        return null;
-      } finally {
-        refreshPromise = null;
+        return false;
       }
+    }, failedAuthEpoch).finally(() => {
+      refreshPromise = null;
     });
   }
 
@@ -230,43 +351,30 @@ async function request<T>(
   if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
+  attachCsrfHeaderIfNeeded(headers, options.method);
 
-  const token = tokenStorage.getAccessToken();
-  if (token && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
-
+  const requestEpoch = getAuthEpoch();
   const response = await fetch(`${API_PREFIX}${path}`, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
-  const usedToken =
-    headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ?? token;
-
-  if (response.status === 401 && retryOnUnauthorized && tokenStorage.getRefreshToken()) {
-    const nextToken = await refreshAccessToken(usedToken);
-    if (nextToken) {
-      headers.set('Authorization', `Bearer ${nextToken}`);
-      return request<T>(path, { ...options, headers }, false);
+  if (response.status === 401 && retryOnUnauthorized && getCsrfToken()) {
+    const refreshed = await refreshAccessToken(requestEpoch);
+    if (refreshed) {
+      const retryHeaders = new Headers(options.headers);
+      if (!retryHeaders.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
+        retryHeaders.set('Content-Type', 'application/json');
+      }
+      retryHeaders.delete(CSRF_HEADER_NAME);
+      attachCsrfHeaderIfNeeded(retryHeaders, options.method);
+      return request<T>(path, { ...options, headers: retryHeaders }, false);
     }
   }
 
   if (!response.ok) {
-    let message = `Request failed with status ${response.status}`;
-    let code = 'HTTP_ERROR';
-    let requestId: string | null | undefined;
-    try {
-      const payload = (await response.json()) as Partial<ApiErrorEnvelope>;
-      if (payload.error) {
-        message = payload.error.message || message;
-        code = payload.error.code || code;
-        requestId = payload.error.request_id;
-      }
-    } catch {
-      // Fallback to status message when body is non-JSON
-    }
-    throw new ApiError(message, response.status, code, requestId);
+    throw await parseApiError(response, `Request failed with status ${response.status}`);
   }
 
   if (response.status === 204) {
@@ -283,14 +391,15 @@ function sendUploadXhr(
     replaceResumeId?: string;
     onProgress?: (percent: number) => void;
   },
-  accessToken: string | null,
 ): Promise<ResumeDetail> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_PREFIX}/resumes/upload`);
+    xhr.withCredentials = true;
 
-    if (accessToken) {
-      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      xhr.setRequestHeader(CSRF_HEADER_NAME, csrfToken);
     }
 
     xhr.upload.onprogress = (event) => {
@@ -344,48 +453,52 @@ export async function uploadResumeWithProgress(
     onProgress?: (percent: number) => void;
   } = {},
 ): Promise<ResumeDetail> {
-  const initialToken = tokenStorage.getAccessToken();
+  const initialEpoch = getAuthEpoch();
   try {
-    return await sendUploadXhr(file, options, initialToken);
+    return await sendUploadXhr(file, options);
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401 && tokenStorage.getRefreshToken()) {
-      const nextToken = await refreshAccessToken(initialToken);
-      if (nextToken) {
-        return sendUploadXhr(file, options, nextToken);
+    if (err instanceof ApiError && err.status === 401 && getCsrfToken()) {
+      const refreshed = await refreshAccessToken(initialEpoch);
+      if (refreshed) {
+        return sendUploadXhr(file, options);
       }
     }
     throw err;
   }
 }
 
+async function parseApiError(res: Response, defaultMessage: string): Promise<ApiError> {
+  let message = defaultMessage;
+  let code = 'HTTP_ERROR';
+  let requestId: string | null | undefined;
+  try {
+    const payload = (await res.json()) as Partial<ApiErrorEnvelope>;
+    if (payload.error) {
+      message = payload.error.message || message;
+      code = payload.error.code || code;
+      requestId = payload.error.request_id;
+    }
+  } catch {
+    // Non-JSON error response
+  }
+  return new ApiError(message, res.status, code, requestId);
+}
+
 async function fetchDownloadBlob(id: string, retryOnUnauthorized = true): Promise<Blob> {
-  const token = tokenStorage.getAccessToken();
+  const requestEpoch = getAuthEpoch();
   const res = await fetch(`${API_PREFIX}/resumes/${id}/download`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    credentials: 'include',
   });
 
-  if (res.status === 401 && retryOnUnauthorized && tokenStorage.getRefreshToken()) {
-    const nextToken = await refreshAccessToken(token);
-    if (nextToken) {
+  if (res.status === 401 && retryOnUnauthorized && getCsrfToken()) {
+    const refreshed = await refreshAccessToken(requestEpoch);
+    if (refreshed) {
       return fetchDownloadBlob(id, false);
     }
   }
 
   if (!res.ok) {
-    let message = 'Failed to download resume';
-    let code = 'HTTP_ERROR';
-    let requestId: string | null | undefined;
-    try {
-      const payload = (await res.json()) as Partial<ApiErrorEnvelope>;
-      if (payload.error) {
-        message = payload.error.message || message;
-        code = payload.error.code || code;
-        requestId = payload.error.request_id;
-      }
-    } catch {
-      // Non-JSON error response
-    }
-    throw new ApiError(message, res.status, code, requestId);
+    throw await parseApiError(res, 'Failed to download resume');
   }
   return res.blob();
 }
@@ -398,25 +511,33 @@ export const apiClient = {
       body: JSON.stringify(payload),
     }, false),
   login: (payload: { email: string; password: string }) =>
-    request<TokenResponse>('/auth/login', {
+    request<AuthSessionResponse>('/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
     }, false),
-  logout: async (refreshToken?: string | null, accessToken?: string | null): Promise<void> => {
-    const effectiveRefresh = refreshToken ?? tokenStorage.getRefreshToken();
-    const effectiveAccess = accessToken ?? tokenStorage.getAccessToken();
-    if (!effectiveRefresh && !effectiveAccess) {
+  logout: async (): Promise<void> => {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    attachCsrfHeaderIfNeeded(headers, 'POST');
+    let res: Response;
+    try {
+      res = await fetch(`${API_PREFIX}/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({}),
+      });
+    } catch {
+      throw new ApiError(
+        'Network error while signing out. Please check your connection and try again.',
+        0,
+        'NETWORK_ERROR',
+      );
+    }
+    // 2xx confirms server revocation + cookie deletion; 401 confirms session invalidation + cookie cleanup.
+    if (res.ok || res.status === 401) {
       return;
     }
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (effectiveAccess) {
-      headers.Authorization = `Bearer ${effectiveAccess}`;
-    }
-    await fetch(`${API_PREFIX}/auth/logout`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(effectiveRefresh ? { refresh_token: effectiveRefresh } : {}),
-    });
+    throw await parseApiError(res, `Logout failed with status ${res.status}`);
   },
   getMe: () => request<UserResponse>('/auth/me'),
   getDashboardSummary: () => request<DashboardSummaryResponse>('/dashboard/summary'),

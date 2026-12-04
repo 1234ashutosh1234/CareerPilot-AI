@@ -1,28 +1,36 @@
-"""Authentication endpoints under /api/v1/auth."""
+"""Authentication endpoints under /api/v1/auth using HttpOnly cookies."""
 
 from typing import Annotated
-from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Request, status
+from fastapi import APIRouter, Body, Depends, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 
-from app.api.deps import CurrentUser, DBSession, bearer_scheme
-from app.core.exceptions import AuthenticationError, AuthorizationError
+from app.api.deps import (
+    CurrentUser,
+    DBSession,
+    bearer_scheme,
+    resolve_user_from_access_token,
+)
+from app.core.config import get_settings
+from app.core.cookies import clear_auth_cookies, set_auth_cookies
+from app.core.exceptions import (
+    AppException,
+    AuthenticationError,
+    build_app_exception_response,
+)
 from app.core.rate_limit import (
     LoginRateLimit,
     RefreshRateLimit,
     RegisterRateLimit,
     get_client_ip,
 )
-from app.core.security import decode_token
 from app.models.user import User
-from app.repositories.user_repository import UserRepository
 from app.schemas.auth import (
+    AuthSessionResponse,
     LoginRequest,
     LogoutRequest,
     RefreshTokenRequest,
     RegisterRequest,
-    TokenResponse,
     UserResponse,
 )
 from app.schemas.common import MessageResponse
@@ -51,73 +59,121 @@ async def register(
 
 @router.post(
     "/login",
-    response_model=TokenResponse,
-    summary="Authenticate and issue JWT tokens",
+    response_model=AuthSessionResponse,
+    summary="Authenticate and issue HttpOnly session cookies",
 )
 async def login(
     payload: LoginRequest,
     request: Request,
+    response: Response,
     db: DBSession,
     _: LoginRateLimit,
-) -> TokenResponse:
-    """Verify credentials and return access + refresh JWT tokens."""
+) -> AuthSessionResponse:
+    """Verify credentials, issue HttpOnly access/refresh cookies, and set CSRF cookie."""
+    settings = get_settings()
     ip_address = get_client_ip(request)
-    return await AuthService(db).login(payload, ip_address=ip_address)
+    issued = await AuthService(db).login(payload, ip_address=ip_address)
+    set_auth_cookies(
+        response,
+        access_token=issued.access_token,
+        refresh_token=issued.refresh_token,
+        csrf_token=issued.csrf_token,
+        settings=settings,
+    )
+    return issued.session
 
 
 @router.post(
     "/refresh",
-    response_model=TokenResponse,
-    summary="Refresh JWT access token",
+    response_model=AuthSessionResponse,
+    summary="Rotate refresh token cookie and issue fresh session cookies",
 )
 async def refresh(
-    payload: RefreshTokenRequest,
     request: Request,
+    response: Response,
     db: DBSession,
     _: RefreshRateLimit,
-) -> TokenResponse:
-    """Issue a new access and refresh token pair from a valid refresh token."""
+    payload: Annotated[RefreshTokenRequest | None, Body()] = None,
+) -> AuthSessionResponse | Response:
+    """Rotate HttpOnly refresh cookie atomically; revoke family and clear cookies on reuse."""
+    settings = get_settings()
     ip_address = get_client_ip(request)
-    return await AuthService(db).refresh_tokens(payload.refresh_token, ip_address=ip_address)
+    refresh_token = request.cookies.get(settings.auth_refresh_cookie_name)
+    if not refresh_token and settings.auth_allow_bearer_fallback and payload:
+        refresh_token = payload.refresh_token
+
+    try:
+        if not refresh_token:
+            raise AuthenticationError("Missing refresh authentication cookie")
+        issued = await AuthService(db).refresh_tokens(refresh_token, ip_address=ip_address)
+    except AppException as exc:
+        error_resp = build_app_exception_response(request, exc)
+        clear_auth_cookies(error_resp, settings)
+        return error_resp
+
+    set_auth_cookies(
+        response,
+        access_token=issued.access_token,
+        refresh_token=issued.refresh_token,
+        csrf_token=issued.csrf_token,
+        settings=settings,
+    )
+    return issued.session
 
 
 @router.post(
     "/logout",
     response_model=MessageResponse,
-    summary="Revoke active refresh token session(s)",
+    summary="Revoke active refresh token session(s) and clear auth cookies",
 )
 async def logout(
     request: Request,
+    response: Response,
     db: DBSession,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
     payload: Annotated[LogoutRequest | None, Body()] = None,
-) -> MessageResponse:
-    """Revoke the provided refresh token family or all active sessions for the caller."""
+) -> MessageResponse | Response:
+    """Revoke the caller's refresh token family (or all sessions) and clear browser cookies."""
+    settings = get_settings()
     current_user: User | None = None
-    refresh_token = payload.refresh_token if payload else None
     revoke_all = payload.revoke_all if payload else False
 
-    if credentials and credentials.credentials:
+    refresh_token = request.cookies.get(settings.auth_refresh_cookie_name)
+    if not refresh_token and settings.auth_allow_bearer_fallback and payload:
+        refresh_token = payload.refresh_token
+
+    access_token = request.cookies.get(settings.auth_access_cookie_name)
+    access_from_cookie = bool(access_token)
+    if not access_token and settings.auth_allow_bearer_fallback and credentials:
+        access_token = credentials.credentials
+
+    if access_token:
         try:
-            token_payload = decode_token(credentials.credentials, expected_type="access")
-            user_id = UUID(str(token_payload["sub"]))
-            resolved = await UserRepository(db).get_by_id(user_id)
-            if resolved is None:
-                raise AuthenticationError("User no longer exists")
-            if not resolved.is_active:
-                raise AuthorizationError("User account is inactive")
-            current_user = resolved
-        except (AuthenticationError, ValueError):
+            current_user = await resolve_user_from_access_token(
+                db, access_token, require_family_id=access_from_cookie
+            )
+        except AuthenticationError:
             if not refresh_token:
-                raise AuthenticationError("Invalid or expired authentication token") from None
+                exc = AuthenticationError("Invalid or expired authentication token")
+                error_resp = build_app_exception_response(request, exc)
+                clear_auth_cookies(error_resp, settings)
+                return error_resp
 
     ip_address = get_client_ip(request)
-    await AuthService(db).logout(
-        current_user=current_user,
-        refresh_token=refresh_token,
-        revoke_all=revoke_all,
-        ip_address=ip_address,
-    )
+    try:
+        await AuthService(db).logout(
+            current_user=current_user,
+            refresh_token=refresh_token,
+            revoke_all=revoke_all,
+            ip_address=ip_address,
+        )
+    except AppException as exc:
+        error_resp = build_app_exception_response(request, exc)
+        if exc.status_code == 401:
+            clear_auth_cookies(error_resp, settings)
+        return error_resp
+
+    clear_auth_cookies(response, settings)
     return MessageResponse(message="Logged out successfully")
 
 
