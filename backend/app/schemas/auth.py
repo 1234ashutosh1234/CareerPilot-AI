@@ -35,12 +35,21 @@ class LogoutRequest(BaseModel):
 
 
 class TokenResponse(BaseModel):
-    """JWT access and refresh token pair."""
+    """Legacy JWT access and refresh token pair schema (unused in cookie-only responses)."""
 
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
     expires_in: int
+
+
+class AuthSessionResponse(BaseModel):
+    """Non-secret session confirmation returned when HttpOnly cookie auth is active."""
+
+    authenticated: bool = True
+    token_type: str = "cookie"
+    expires_in: int
+    user: "UserResponse"
 
 
 class UserResponse(BaseModel):

@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
     refresh_token_retention_days: int = Field(default=30, ge=1)
+    auth_access_cookie_name: str = "cp_access"
+    auth_refresh_cookie_name: str = "cp_refresh"
+    auth_csrf_cookie_name: str = "cp_csrf"
+    auth_cookie_secure: bool | None = None
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_allow_bearer_fallback: bool = False
 
     # Database
     database_url: str = (
@@ -86,7 +92,7 @@ class Settings(BaseSettings):
         default_factory=lambda: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     )
     cors_allow_headers: list[str] = Field(
-        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID"]
+        default_factory=lambda: ["Authorization", "Content-Type", "X-Request-ID", "X-CSRF-Token"]
     )
 
     # Resume Storage & Limits
@@ -142,7 +148,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_cors(self) -> "Settings":
-        """Disallow insecure wildcard CORS settings in staging or production."""
+        """Disallow insecure wildcard CORS and weak cookie flags in staging/production."""
         if self.app_env in {"staging", "production"}:
             if "*" in self.cors_origins:
                 raise ValueError("CORS_ORIGINS cannot contain '*' in staging or production")
@@ -150,7 +156,20 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "CORS methods and headers cannot use wildcard '*' in staging or production"
                 )
+            if self.auth_cookie_secure is False:
+                raise ValueError(
+                    "AUTH_COOKIE_SECURE cannot be false in staging or production"
+                )
+        if self.auth_cookie_samesite == "none" and not self.cookie_secure:
+            raise ValueError("AUTH_COOKIE_SAMESITE='none' requires secure cookies")
         return self
+
+    @property
+    def cookie_secure(self) -> bool:
+        """Set Secure cookie attribute in staging/production unless explicitly configured in dev."""
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.app_env in {"staging", "production"}
 
     @property
     def api_docs_enabled(self) -> bool:

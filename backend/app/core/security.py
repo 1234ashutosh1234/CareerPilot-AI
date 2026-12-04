@@ -1,6 +1,8 @@
-"""Password hashing (Argon2) and JWT token helpers."""
+"""Password hashing (Argon2), JWT token helpers, and session-bound CSRF tokens."""
 
 import hashlib
+import hmac
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +25,7 @@ class IssuedRefreshToken:
     token: str
     jti: str
     expires_at: datetime
+    family_id: str | None = None
 
 
 def hash_token_jti(jti: str) -> str:
@@ -63,46 +66,65 @@ def create_token(
     return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)
 
 
-def create_access_token(subject: str, role: str = "candidate") -> str:
+def create_access_token(
+    subject: str,
+    role: str = "candidate",
+    *,
+    family_id: str | None = None,
+) -> str:
     """Create a short-lived JWT access token."""
     settings = get_settings()
+    extra_claims: dict[str, Any] = {"role": role}
+    if family_id is not None:
+        extra_claims["fid"] = family_id
     return create_token(
         subject=subject,
         token_type="access",
         expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
-        extra_claims={"role": role},
+        extra_claims=extra_claims,
     )
 
 
-def issue_refresh_token(subject: str) -> IssuedRefreshToken:
+def issue_refresh_token(
+    subject: str,
+    *,
+    family_id: str | None = None,
+) -> IssuedRefreshToken:
     """Create a longer-lived JWT refresh token and return its metadata for tracking."""
     settings = get_settings()
     now = datetime.now(UTC)
     expires_delta = timedelta(days=settings.refresh_token_expire_days)
     jti = str(uuid4())
     expires_at = now + expires_delta
+    extra_claims: dict[str, Any] | None = {"fid": family_id} if family_id is not None else None
     token = create_token(
         subject=subject,
         token_type="refresh",
         expires_delta=expires_delta,
         jti=jti,
+        extra_claims=extra_claims,
     )
-    return IssuedRefreshToken(token=token, jti=jti, expires_at=expires_at)
+    return IssuedRefreshToken(token=token, jti=jti, expires_at=expires_at, family_id=family_id)
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, *, family_id: str | None = None) -> str:
     """Create a longer-lived JWT refresh token."""
-    return issue_refresh_token(subject).token
+    return issue_refresh_token(subject, family_id=family_id).token
 
 
-def decode_token(token: str, expected_type: str | None = None) -> dict[str, Any]:
-    """Decode and validate a JWT token, optionally enforcing its token type."""
+def _decode_jwt(
+    token: str,
+    *,
+    expected_type: str | None = None,
+    verify_exp: bool = True,
+) -> dict[str, Any]:
     settings = get_settings()
     try:
         payload: dict[str, Any] = jwt.decode(
             token,
             settings.secret_key,
             algorithms=[settings.algorithm],
+            options={"verify_exp": verify_exp},
         )
     except jwt.PyJWTError as exc:
         raise AuthenticationError("Invalid or expired token") from exc
@@ -114,3 +136,41 @@ def decode_token(token: str, expected_type: str | None = None) -> dict[str, Any]
     if expected_type == "refresh" and not payload.get("jti"):
         raise AuthenticationError("Refresh token missing jti")
     return payload
+
+
+def decode_token(token: str, expected_type: str | None = None) -> dict[str, Any]:
+    """Decode and validate a JWT token, optionally enforcing its token type."""
+    return _decode_jwt(token, expected_type=expected_type, verify_exp=True)
+
+
+def decode_token_ignore_exp(token: str, expected_type: str | None = None) -> dict[str, Any]:
+    """Verify JWT signature/type without enforcing exp (used solely for CSRF session binding)."""
+    return _decode_jwt(token, expected_type=expected_type, verify_exp=False)
+
+
+def _csrf_signing_key() -> bytes:
+    settings = get_settings()
+    return hashlib.sha256(f"careerpilot-csrf-v1:{settings.secret_key}".encode()).digest()
+
+
+def _sign_csrf_nonce(*, user_id: str, family_id: str, nonce: str) -> str:
+    message = f"{user_id}:{family_id}:{nonce}".encode()
+    return hmac.new(_csrf_signing_key(), message, hashlib.sha256).hexdigest()
+
+
+def create_csrf_token(*, user_id: str, family_id: str) -> str:
+    """Issue a signed CSRF token cryptographically bound to the user session family."""
+    nonce = secrets.token_urlsafe(24)
+    signature = _sign_csrf_nonce(user_id=user_id, family_id=family_id, nonce=nonce)
+    return f"{nonce}.{signature}"
+
+
+def verify_csrf_token(token: str, *, user_id: str, family_id: str) -> bool:
+    """Validate a CSRF token format and HMAC signature using constant-time comparison."""
+    if "." not in token:
+        return False
+    nonce, provided_sig = token.split(".", 1)
+    if not nonce or not provided_sig:
+        return False
+    expected_sig = _sign_csrf_nonce(user_id=user_id, family_id=family_id, nonce=nonce)
+    return hmac.compare_digest(provided_sig, expected_sig)

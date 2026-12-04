@@ -108,12 +108,20 @@ async def _register_and_auth_headers(client: AsyncClient, email: str) -> dict[st
             "full_name": "Test Candidate",
         },
     )
+    client.cookies.clear()
     login_resp = await client.post(
         "/api/v1/auth/login",
         json={"email": email, "password": "StrongPassword123!"},
     )
-    token = login_resp.json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+    assert login_resp.status_code == 200
+    access_cookie = client.cookies.get("cp_access") or ""
+    refresh_cookie = client.cookies.get("cp_refresh") or ""
+    csrf_cookie = client.cookies.get("cp_csrf") or ""
+    client.cookies.clear()
+    cookie_header = (
+        f"cp_access={access_cookie}; cp_refresh={refresh_cookie}; cp_csrf={csrf_cookie}"
+    )
+    return {"Cookie": cookie_header, "X-CSRF-Token": csrf_cookie}
 
 
 @pytest.mark.asyncio
