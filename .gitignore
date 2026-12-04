@@ -1,0 +1,62 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Uploads & Runtime Artifacts
+backend/uploads/
+*.sqlite
+*.db
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# All local environment files
+.env.*
+!.env.example
+
+# Nested Gravitas source clone
+/Gravitas/
+
+# Runtime logs
+*.log
+
+# Python type-check and test artifacts
+.dmypy.json
+
+# Generated Python tool cache
+/backend/3.12/
+
+# Local Antigravity skill
+/.agents/skills/gravitas/
