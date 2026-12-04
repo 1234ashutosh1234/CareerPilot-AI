@@ -8,6 +8,12 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from app.api.deps import CurrentUser, DBSession, bearer_scheme
 from app.core.exceptions import AuthenticationError, AuthorizationError
+from app.core.rate_limit import (
+    LoginRateLimit,
+    RefreshRateLimit,
+    RegisterRateLimit,
+    get_client_ip,
+)
 from app.core.security import decode_token
 from app.models.user import User
 from app.repositories.user_repository import UserRepository
@@ -35,9 +41,10 @@ async def register(
     payload: RegisterRequest,
     request: Request,
     db: DBSession,
+    _: RegisterRateLimit,
 ) -> UserResponse:
     """Create a new user and initialize their empty candidate profile."""
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     user = await AuthService(db).register(payload, ip_address=ip_address)
     return UserResponse.model_validate(user)
 
@@ -51,9 +58,10 @@ async def login(
     payload: LoginRequest,
     request: Request,
     db: DBSession,
+    _: LoginRateLimit,
 ) -> TokenResponse:
     """Verify credentials and return access + refresh JWT tokens."""
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     return await AuthService(db).login(payload, ip_address=ip_address)
 
 
@@ -66,9 +74,10 @@ async def refresh(
     payload: RefreshTokenRequest,
     request: Request,
     db: DBSession,
+    _: RefreshRateLimit,
 ) -> TokenResponse:
     """Issue a new access and refresh token pair from a valid refresh token."""
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     return await AuthService(db).refresh_tokens(payload.refresh_token, ip_address=ip_address)
 
 
@@ -102,7 +111,7 @@ async def logout(
             if not refresh_token:
                 raise AuthenticationError("Invalid or expired authentication token") from None
 
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     await AuthService(db).logout(
         current_user=current_user,
         refresh_token=refresh_token,

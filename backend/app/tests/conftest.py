@@ -3,7 +3,7 @@
 import asyncio
 import os
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.models  # noqa: F401 - register all ORM tables
 from app.core.config import get_settings
+from app.core.rate_limit import set_rate_limit_redis_for_tests
 from app.database.base import Base
 from app.database.session import get_db
 from app.main import create_app
@@ -23,11 +24,16 @@ if sys.platform == "win32" and "+psycopg" in TEST_DATABASE_URL:
 
 
 @pytest.fixture(autouse=True)
-def isolated_test_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def isolated_test_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Use isolated resume storage and deterministic offline embeddings during tests."""
     monkeypatch.setenv("RESUME_STORAGE_DIR", str(tmp_path / "uploads"))
     monkeypatch.setenv("EMBEDDING_BACKEND", "hash_fallback")
     monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
+    set_rate_limit_redis_for_tests(None)
+    get_settings.cache_clear()
+    yield
+    set_rate_limit_redis_for_tests(None)
     get_settings.cache_clear()
 
 

@@ -13,6 +13,7 @@ from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging, get_logger
+from app.core.rate_limit import close_rate_limiter
 from app.database.session import engine
 
 logger = get_logger(__name__)
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     logger.info("application_starting", app_name=settings.app_name, env=settings.app_env)
     yield
+    await close_rate_limiter()
     await engine.dispose()
     logger.info("application_stopped", app_name=settings.app_name)
 

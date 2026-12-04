@@ -21,12 +21,14 @@ class AppException(Exception):
         code: str = "APP_ERROR",
         status_code: int = status.HTTP_400_BAD_REQUEST,
         details: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
         self.details = details
+        self.headers = headers
 
 
 class AuthenticationError(AppException):
@@ -102,6 +104,35 @@ class ScannedPDFError(AppException):
         )
 
 
+class RateLimitExceededError(AppException):
+    """Raised when an endpoint exceeds its configured Redis rate limit."""
+
+    def __init__(
+        self,
+        retry_after: int,
+        message: str = "Too many requests. Please try again later.",
+    ) -> None:
+        safe_retry = max(1, int(retry_after))
+        super().__init__(
+            message,
+            code="RATE_LIMIT_EXCEEDED",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            details={"retry_after_seconds": safe_retry},
+            headers={"Retry-After": str(safe_retry)},
+        )
+
+
+class ServiceUnavailableError(AppException):
+    """Raised when a required backing dependency is unavailable in fail-closed mode."""
+
+    def __init__(self, message: str = "Service temporarily unavailable") -> None:
+        super().__init__(
+            message,
+            code="SERVICE_UNAVAILABLE",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+
 def _error_payload(
     request: Request,
     *,
@@ -127,7 +158,9 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppException)
     async def handle_app_exception(request: Request, exc: AppException) -> JSONResponse:
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        headers: dict[str, str] = dict(exc.headers or {})
+        if exc.status_code == 401 and "WWW-Authenticate" not in headers:
+            headers["WWW-Authenticate"] = "Bearer"
         return JSONResponse(
             status_code=exc.status_code,
             content=_error_payload(
@@ -136,7 +169,7 @@ def register_exception_handlers(app: FastAPI) -> None:
                 message=exc.message,
                 details=exc.details,
             ),
-            headers=headers,
+            headers=headers or None,
         )
 
     @app.exception_handler(RequestValidationError)

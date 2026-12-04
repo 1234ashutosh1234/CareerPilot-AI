@@ -7,6 +7,7 @@ from fastapi import APIRouter, File, Form, Response, UploadFile, status
 
 from app.api.deps import CurrentUser, DBSession
 from app.core.config import get_settings
+from app.core.rate_limit import ResumeUploadRateLimit
 from app.rag.retriever import ResumeRetriever
 from app.schemas.common import MessageResponse
 from app.schemas.resume import (
@@ -32,6 +33,7 @@ async def upload_resume(
     current_user: CurrentUser,
     db: DBSession,
     file: Annotated[UploadFile, File(...)],
+    _: ResumeUploadRateLimit,
     title: Annotated[str | None, Form()] = None,
     replace_resume_id: Annotated[UUID | None, Form()] = None,
 ) -> ResumeDetailResponse:

@@ -39,8 +39,19 @@ class Settings(BaseSettings):
     db_pool_size: int = 5
     db_max_overflow: int = 10
 
-    # Redis
+    # Redis & Rate Limiting
     redis_url: str = "redis://localhost:6379/0"
+    rate_limit_enabled: bool = True
+    rate_limit_fail_open: bool = True
+    rate_limit_login_requests: int = 10
+    rate_limit_login_window_seconds: int = 60
+    rate_limit_register_requests: int = 5
+    rate_limit_register_window_seconds: int = 60
+    rate_limit_refresh_requests: int = 20
+    rate_limit_refresh_window_seconds: int = 60
+    rate_limit_resume_upload_requests: int = 10
+    rate_limit_resume_upload_window_seconds: int = 300
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
 
     # CORS
     cors_origins: list[str] = Field(
