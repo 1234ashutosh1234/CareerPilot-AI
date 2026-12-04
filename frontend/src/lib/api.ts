@@ -153,9 +153,35 @@ function attachCsrfHeaderIfNeeded(headers: Headers, method?: string): void {
 }
 
 let refreshPromise: Promise<boolean> | null = null;
-const LOCK_LEASE_MS = 10_000;
-const LOCK_WAIT_TIMEOUT_MS = 8_000;
-const LOCK_POLL_MS = 40;
+const DEFAULT_LOCK_LEASE_MS = 10_000;
+const DEFAULT_LOCK_WAIT_TIMEOUT_MS = 8_000;
+const DEFAULT_LOCK_POLL_MS = 40;
+const DEFAULT_LOCK_VERIFY_DELAY_MS = 5;
+
+export interface RefreshLockConfig {
+  leaseMs: number;
+  waitTimeoutMs: number;
+  pollMs: number;
+  verifyDelayMs: number;
+}
+
+let refreshLockConfig: RefreshLockConfig = {
+  leaseMs: DEFAULT_LOCK_LEASE_MS,
+  waitTimeoutMs: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+  pollMs: DEFAULT_LOCK_POLL_MS,
+  verifyDelayMs: DEFAULT_LOCK_VERIFY_DELAY_MS,
+};
+
+export function configureRefreshLockForTests(overrides?: Partial<RefreshLockConfig>): void {
+  refreshLockConfig = {
+    leaseMs: overrides?.leaseMs ?? DEFAULT_LOCK_LEASE_MS,
+    waitTimeoutMs: overrides?.waitTimeoutMs ?? DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+    pollMs: overrides?.pollMs ?? DEFAULT_LOCK_POLL_MS,
+    verifyDelayMs: overrides?.verifyDelayMs ?? DEFAULT_LOCK_VERIFY_DELAY_MS,
+  };
+}
+
+let lockLeaseSequence = 0;
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -182,56 +208,89 @@ function readRefreshLock(): RefreshLockLease | null {
   return null;
 }
 
+type LocalLockResult = { acquired: true; value: boolean } | { acquired: false };
+
 async function withLocalStorageRefreshLock(
   fn: () => Promise<boolean>,
-): Promise<boolean> {
-  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+): Promise<LocalLockResult> {
+  const { leaseMs, waitTimeoutMs, pollMs, verifyDelayMs } = refreshLockConfig;
+  const ownerToken = `${TAB_ID}:${++lockLeaseSequence}`;
+  const deadline = Date.now() + waitTimeoutMs;
   let acquired = false;
 
   while (Date.now() < deadline) {
     const existing = readRefreshLock();
-    if (existing && existing.expiresAt > Date.now() && existing.owner !== TAB_ID) {
-      await delay(LOCK_POLL_MS);
+    if (existing && existing.expiresAt > Date.now() && existing.owner !== ownerToken) {
+      await delay(pollMs);
       continue;
     }
 
     const lease: RefreshLockLease = {
-      owner: TAB_ID,
-      expiresAt: Date.now() + LOCK_LEASE_MS,
+      owner: ownerToken,
+      expiresAt: Date.now() + leaseMs,
     };
     try {
       localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify(lease));
     } catch {
-      return fn();
+      return { acquired: false };
     }
 
-    await delay(5);
+    await delay(verifyDelayMs);
     const confirmed = readRefreshLock();
-    if (confirmed?.owner === TAB_ID) {
+    if (confirmed?.owner === ownerToken && confirmed.expiresAt > Date.now()) {
       acquired = true;
       break;
     }
   }
 
-  try {
-    return await fn();
-  } finally {
-    if (acquired) {
+  if (!acquired) {
+    return { acquired: false };
+  }
+
+  const renewIntervalMs = Math.max(10, Math.floor(leaseMs / 3));
+  const renewTimer = setInterval(() => {
+    try {
       const current = readRefreshLock();
-      if (current?.owner === TAB_ID) {
+      if (current?.owner === ownerToken) {
+        const renewed: RefreshLockLease = {
+          owner: ownerToken,
+          expiresAt: Date.now() + leaseMs,
+        };
+        localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify(renewed));
+      }
+    } catch {
+      // Ignore transient storage errors during lease renewal.
+    }
+  }, renewIntervalMs);
+
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    clearInterval(renewTimer);
+    try {
+      const current = readRefreshLock();
+      if (current?.owner === ownerToken) {
         localStorage.removeItem(REFRESH_LOCK_KEY);
       }
+    } catch {
+      // Ignore storage cleanup failure.
     }
   }
 }
 
 async function withCrossTabRefreshLock(
   fn: () => Promise<boolean>,
+  failedAuthEpoch?: string | null,
 ): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
     return navigator.locks.request(AUTH_REFRESH_LOCK_NAME, fn);
   }
-  return withLocalStorageRefreshLock(fn);
+  const result = await withLocalStorageRefreshLock(fn);
+  if (!result.acquired) {
+    const currentEpoch = getAuthEpoch();
+    return Boolean(getCsrfToken() && currentEpoch && currentEpoch !== failedAuthEpoch);
+  }
+  return result.value;
 }
 
 export async function refreshAccessToken(
@@ -274,9 +333,9 @@ export async function refreshAccessToken(
         return true;
       } catch {
         return false;
-      } finally {
-        refreshPromise = null;
       }
+    }, failedAuthEpoch).finally(() => {
+      refreshPromise = null;
     });
   }
 
@@ -315,20 +374,7 @@ async function request<T>(
   }
 
   if (!response.ok) {
-    let message = `Request failed with status ${response.status}`;
-    let code = 'HTTP_ERROR';
-    let requestId: string | null | undefined;
-    try {
-      const payload = (await response.json()) as Partial<ApiErrorEnvelope>;
-      if (payload.error) {
-        message = payload.error.message || message;
-        code = payload.error.code || code;
-        requestId = payload.error.request_id;
-      }
-    } catch {
-      // Fallback to status message when body is non-JSON
-    }
-    throw new ApiError(message, response.status, code, requestId);
+    throw await parseApiError(response, `Request failed with status ${response.status}`);
   }
 
   if (response.status === 204) {
@@ -421,6 +467,23 @@ export async function uploadResumeWithProgress(
   }
 }
 
+async function parseApiError(res: Response, defaultMessage: string): Promise<ApiError> {
+  let message = defaultMessage;
+  let code = 'HTTP_ERROR';
+  let requestId: string | null | undefined;
+  try {
+    const payload = (await res.json()) as Partial<ApiErrorEnvelope>;
+    if (payload.error) {
+      message = payload.error.message || message;
+      code = payload.error.code || code;
+      requestId = payload.error.request_id;
+    }
+  } catch {
+    // Non-JSON error response
+  }
+  return new ApiError(message, res.status, code, requestId);
+}
+
 async function fetchDownloadBlob(id: string, retryOnUnauthorized = true): Promise<Blob> {
   const requestEpoch = getAuthEpoch();
   const res = await fetch(`${API_PREFIX}/resumes/${id}/download`, {
@@ -435,20 +498,7 @@ async function fetchDownloadBlob(id: string, retryOnUnauthorized = true): Promis
   }
 
   if (!res.ok) {
-    let message = 'Failed to download resume';
-    let code = 'HTTP_ERROR';
-    let requestId: string | null | undefined;
-    try {
-      const payload = (await res.json()) as Partial<ApiErrorEnvelope>;
-      if (payload.error) {
-        message = payload.error.message || message;
-        code = payload.error.code || code;
-        requestId = payload.error.request_id;
-      }
-    } catch {
-      // Non-JSON error response
-    }
-    throw new ApiError(message, res.status, code, requestId);
+    throw await parseApiError(res, 'Failed to download resume');
   }
   return res.blob();
 }
@@ -468,12 +518,26 @@ export const apiClient = {
   logout: async (): Promise<void> => {
     const headers = new Headers({ 'Content-Type': 'application/json' });
     attachCsrfHeaderIfNeeded(headers, 'POST');
-    await fetch(`${API_PREFIX}/auth/logout`, {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({}),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${API_PREFIX}/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({}),
+      });
+    } catch {
+      throw new ApiError(
+        'Network error while signing out. Please check your connection and try again.',
+        0,
+        'NETWORK_ERROR',
+      );
+    }
+    // 2xx confirms server revocation + cookie deletion; 401 confirms session invalidation + cookie cleanup.
+    if (res.ok || res.status === 401) {
+      return;
+    }
+    throw await parseApiError(res, `Logout failed with status ${res.status}`);
   },
   getMe: () => request<UserResponse>('/auth/me'),
   getDashboardSummary: () => request<DashboardSummaryResponse>('/dashboard/summary'),

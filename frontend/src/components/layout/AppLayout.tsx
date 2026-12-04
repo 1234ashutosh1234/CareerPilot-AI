@@ -10,7 +10,7 @@ import { Sidebar } from './Sidebar';
 
 export function AppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { user, logout } = useAuth();
+  const { user, logout, isLoggingOut, logoutError, clearLogoutError } = useAuth();
 
   const healthQuery = useQuery({
     queryKey: ['health'],
@@ -63,12 +63,33 @@ export function AppLayout() {
                 <p className="text-xs text-slate-400">{user.email}</p>
               </div>
             )}
-            <Button variant="ghost" onClick={logout} title="Sign out">
+            <Button
+              variant="ghost"
+              onClick={() => void logout()}
+              isLoading={isLoggingOut}
+              title="Sign out"
+            >
               <LogOut className="h-4 w-4" />
               <span className="hidden sm:inline">Sign out</span>
             </Button>
           </div>
         </header>
+
+        {logoutError && (
+          <div
+            role="alert"
+            className="mx-4 mt-4 flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-300 sm:mx-6"
+          >
+            <span>{logoutError}</span>
+            <button
+              type="button"
+              onClick={clearLogoutError}
+              className="text-xs font-medium text-rose-200 underline hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8">
           <Outlet />

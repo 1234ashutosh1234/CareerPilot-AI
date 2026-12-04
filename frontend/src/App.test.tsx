@@ -11,6 +11,7 @@ import {
   apiClient,
   bumpAuthEpoch,
   clearAuthEpoch,
+  configureRefreshLockForTests,
   getCsrfToken,
   uploadResumeWithProgress,
 } from './lib/api';
@@ -81,6 +82,7 @@ const mockProfile: CandidateProfile = {
 
 describe('CareerPilot AI Frontend', () => {
   afterEach(() => {
+    configureRefreshLockForTests();
     clearAuthEpoch();
     localStorage.clear();
     document.cookie = 'cp_csrf=; Path=/; Max-Age=0';
@@ -480,7 +482,7 @@ describe('CareerPilot AI Frontend', () => {
       return (
         <div>
           <span>{user ? user.email : 'signed-out'}</span>
-          <button type="button" onClick={logout}>
+          <button type="button" onClick={() => void logout()}>
             Trigger Logout
           </button>
         </div>
@@ -506,6 +508,7 @@ describe('CareerPilot AI Frontend', () => {
     expect(logoutCalls[0].csrf).toBe('csrf-session-1');
     expect(logoutCalls[0].auth).toBeNull();
     expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBeNull();
+    expect(broadcastedPayloads).toContainEqual(expect.objectContaining({ type: 'LOGOUT' }));
     expect(broadcastedPayloads.some((p) => JSON.stringify(p).includes('access_token'))).toBe(false);
     expect(broadcastedPayloads.some((p) => JSON.stringify(p).includes('refresh_token'))).toBe(false);
   });
@@ -922,5 +925,204 @@ describe('CareerPilot AI Frontend', () => {
       link: 'https://github.com/priya/careerpilot',
       bullets: ['Parsed PDF/DOCX cleanly', 'Indexed chunks in pgvector'],
     });
+  });
+
+  it('preserves authenticated state, shows error, and skips tab sync when logout returns 403 or fails on network', async () => {
+    document.cookie = 'cp_csrf=csrf-logout-err; Path=/';
+    const epoch = bumpAuthEpoch();
+    const broadcastedPayloads: unknown[] = [];
+
+    class CapturingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(data: unknown) {
+        broadcastedPayloads.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', CapturingBroadcastChannel);
+
+    let logoutMode: '403' | 'network' | '401' = '403';
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/me')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'u-1',
+              email: 'ada@example.com',
+              full_name: 'Ada Lovelace',
+              role: 'candidate',
+              is_active: true,
+              is_verified: false,
+              created_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/auth/logout')) {
+        if (logoutMode === '403') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: { code: 'AUTHORIZATION_ERROR', message: 'Invalid or missing CSRF token' },
+              }),
+              { status: 403, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (logoutMode === 'network') {
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { code: 'AUTHENTICATION_ERROR', message: 'Expired' } }),
+            { status: 401, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    function LogoutErrorHarness() {
+      const { user, logout, logoutError } = useAuth();
+      return (
+        <div>
+          <span>{user ? user.email : 'signed-out'}</span>
+          {logoutError && <div role="alert">{logoutError}</div>}
+          <button type="button" onClick={() => void logout()}>
+            Sign Out
+          </button>
+        </div>
+      );
+    }
+
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(['profile'], mockProfile);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <LogoutErrorHarness />
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('ada@example.com')).toBeInTheDocument();
+
+    // 1. 403 CSRF rejection preserves auth state, cache, epoch, shows error, and does not sync tabs
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/CSRF|security/i);
+    expect(screen.getByText('ada@example.com')).toBeInTheDocument();
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBe(epoch);
+    expect(queryClient.getQueryData(['profile'])).toEqual(mockProfile);
+    expect(broadcastedPayloads).toEqual([]);
+
+    // 2. Network error preserves auth state, cache, epoch, shows error, and does not sync tabs
+    logoutMode = 'network';
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/network error/i);
+    expect(screen.getByText('ada@example.com')).toBeInTheDocument();
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBe(epoch);
+    expect(queryClient.getQueryData(['profile'])).toEqual(mockProfile);
+    expect(broadcastedPayloads).toEqual([]);
+
+    // 3. Server 401 (confirmed invalid session + cookie cleanup) completes logout and syncs tabs
+    logoutMode = '401';
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }));
+    await waitFor(() => {
+      expect(screen.getByText('signed-out')).toBeInTheDocument();
+    });
+    expect(localStorage.getItem(AUTH_SESSION_EPOCH_KEY)).toBeNull();
+    expect(broadcastedPayloads).toContainEqual(expect.objectContaining({ type: 'LOGOUT' }));
+  });
+
+  it('prevents duplicate refresh when one tab exceeds lock wait timeout and renews lock lease while refreshing', async () => {
+    document.cookie = 'cp_csrf=csrf-slow-1; Path=/';
+    bumpAuthEpoch();
+
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      locks: undefined,
+    });
+
+    vi.resetModules();
+    const tab1 = await import('./lib/api');
+    vi.resetModules();
+    const tab2 = await import('./lib/api');
+
+    // Configure tab1 with short lease (50ms) renewed by heartbeat while refresh runs 220ms,
+    // and configure tab2 with waitTimeoutMs (110ms) shorter than tab1's 220ms refresh.
+    tab1.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 400, pollMs: 15, verifyDelayMs: 5 });
+    tab2.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 110, pollMs: 15, verifyDelayMs: 5 });
+
+    let cookieSessionFresh = false;
+    let refreshCount = 0;
+    const broadcasted: unknown[] = [];
+
+    class CapturingBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      postMessage(data: unknown) {
+        broadcasted.push(data);
+      }
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', CapturingBroadcastChannel);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      expect(init?.credentials).toBe('include');
+      if (url.endsWith('/api/v1/auth/refresh')) {
+        refreshCount += 1;
+        await new Promise((r) => setTimeout(r, 220));
+        cookieSessionFresh = true;
+        document.cookie = 'cp_csrf=csrf-slow-2; Path=/';
+        return new Response(
+          JSON.stringify({ authenticated: true, token_type: 'cookie', expires_in: 1800 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (!cookieSessionFresh) {
+        return new Response(JSON.stringify({ error: { message: 'Expired' } }), { status: 401 });
+      }
+      if (url.endsWith('/api/v1/profile')) {
+        return new Response(JSON.stringify(mockProfile), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/resumes')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const tab1Promise = tab1.apiClient.getProfile();
+    await new Promise((r) => setTimeout(r, 15));
+    const tab2Promise = tab2.apiClient.listResumes();
+
+    const [tab1Result, tab2Result] = await Promise.allSettled([tab1Promise, tab2Promise]);
+
+    // tab1's lease was renewed past 50ms -> tab1 succeeds; tab2 timed out at 110ms -> NEVER calls /auth/refresh
+    expect(tab1Result.status).toBe('fulfilled');
+    expect(tab2Result.status).toBe('rejected');
+    expect(refreshCount).toBe(1);
+    expect(broadcasted.some((msg) => (msg as { type?: string }).type === 'LOGOUT')).toBe(false);
+    expect(localStorage.getItem('careerpilot.auth.refresh_lock')).toBeNull();
+
+    // If a tab times out AFTER another tab updated the session epoch, it reuses the refreshed session
+    localStorage.setItem(
+      'careerpilot.auth.refresh_lock',
+      JSON.stringify({ owner: 'other-tab-busy', expiresAt: Date.now() + 5000 }),
+    );
+    tab2.configureRefreshLockForTests({ leaseMs: 50, waitTimeoutMs: 25, pollMs: 10, verifyDelayMs: 5 });
+    const preRequestEpoch = localStorage.getItem(AUTH_SESSION_EPOCH_KEY);
+    // Simulate remote tab bumping epoch during tab2's request/wait window
+    setTimeout(() => {
+      tab1.bumpAuthEpoch();
+    }, 10);
+    const reused = await tab2.refreshAccessToken(preRequestEpoch);
+    expect(reused).toBe(true);
+    expect(refreshCount).toBe(1);
+
+    tab1.configureRefreshLockForTests();
+    tab2.configureRefreshLockForTests();
   });
 });

@@ -11,6 +11,7 @@ import { QueryClientContext } from '@tanstack/react-query';
 import {
   AUTH_BROADCAST_CHANNEL_NAME,
   AUTH_SESSION_EPOCH_KEY,
+  ApiError,
   apiClient,
   broadcastAuthEvent,
   bumpAuthEpoch,
@@ -25,17 +26,42 @@ interface AuthContextValue {
   user: UserResponse | null;
   isLoading: boolean;
   isAuthenticated: boolean;
+  isLoggingOut: boolean;
+  logoutError: string | null;
+  clearLogoutError: () => void;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, fullName: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
+function formatLogoutError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return 'Sign out could not be verified (security/CSRF check failed). Reload the page and try again.';
+    }
+    if (err.status >= 500) {
+      return 'Server error while signing out. Your session may still be active — please try again.';
+    }
+    if (err.status === 0) {
+      return err.message;
+    }
+    return err.message || 'Sign out failed. Please try again.';
+  }
+  return 'Unable to complete sign out. Please try again.';
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useContext(QueryClientContext);
   const [user, setUser] = useState<UserResponse | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+
+  const clearLogoutError = useCallback(() => {
+    setLogoutError(null);
+  }, []);
 
   const clearLocalAuthState = useCallback(
     (clearStorageEpoch = true) => {
@@ -44,6 +70,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         clearAuthEpoch();
       }
       queryClient?.clear();
+      setLogoutError(null);
       setUser(null);
     },
     [queryClient],
@@ -116,6 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (email: string, password: string) => {
     clearLegacyTokenStorage();
+    setLogoutError(null);
     const session = await apiClient.login({ email, password });
     const epoch = bumpAuthEpoch();
     setUser(session.user);
@@ -130,13 +158,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [login],
   );
 
-  const logout = useCallback(() => {
-    const requestLogout = apiClient.logout();
-    clearLocalAuthState();
-    broadcastAuthEvent({ type: 'LOGOUT' });
-    void requestLogout.catch(() => {
-      // Local session state is already cleared; ignore network errors during revocation.
-    });
+  const logout = useCallback(async () => {
+    setLogoutError(null);
+    setIsLoggingOut(true);
+    try {
+      await apiClient.logout();
+      clearLocalAuthState();
+      broadcastAuthEvent({ type: 'LOGOUT' });
+    } catch (err) {
+      setLogoutError(formatLogoutError(err));
+    } finally {
+      setIsLoggingOut(false);
+    }
   }, [clearLocalAuthState]);
 
   const value = useMemo<AuthContextValue>(
@@ -144,11 +177,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       isLoading,
       isAuthenticated: Boolean(user),
+      isLoggingOut,
+      logoutError,
+      clearLogoutError,
       login,
       register,
       logout,
     }),
-    [user, isLoading, login, register, logout],
+    [user, isLoading, isLoggingOut, logoutError, clearLogoutError, login, register, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
