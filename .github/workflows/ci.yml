@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-   backend:
-     name: Backend Tests
+  backend:
+    name: Backend Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
