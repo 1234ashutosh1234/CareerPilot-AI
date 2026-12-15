@@ -9,13 +9,14 @@ from app.core.config import get_settings
 
 settings = get_settings()
 
-_is_sqlite = settings.database_url.startswith("sqlite")
+_database_url = settings.async_database_url
+_is_sqlite = _database_url.startswith("sqlite")
 _engine_kwargs: dict[str, object] = {"echo": False, "pool_pre_ping": True}
 if not _is_sqlite:
     _engine_kwargs["pool_size"] = settings.db_pool_size
     _engine_kwargs["max_overflow"] = settings.db_max_overflow
 
-engine = create_async_engine(settings.database_url, **_engine_kwargs)
+engine = create_async_engine(_database_url, **_engine_kwargs)
 
 async_session_factory = async_sessionmaker(
     bind=engine,

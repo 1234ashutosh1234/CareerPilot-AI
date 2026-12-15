@@ -20,6 +20,15 @@ _WEAK_SECRET_SUBSTRINGS = (
 )
 
 
+def normalize_async_database_url(database_url: str) -> str:
+    """Normalize PostgreSQL connection URLs to use psycopg without altering explicit drivers."""
+    if database_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + database_url.removeprefix("postgresql://")
+    if database_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + database_url.removeprefix("postgres://")
+    return database_url
+
+
 def configure_windows_event_loop_policy(database_url: str) -> None:
     """Use SelectorEventLoop on Windows when Psycopg async driver is configured."""
     if sys.platform == "win32" and "+psycopg" in database_url:
@@ -184,9 +193,14 @@ class Settings(BaseSettings):
         return self.max_resume_size_mb * 1024 * 1024
 
     @property
+    def async_database_url(self) -> str:
+        """Return an async-compatible SQLAlchemy URL, normalizing Render PostgreSQL URLs."""
+        return normalize_async_database_url(self.database_url)
+
+    @property
     def sync_database_url(self) -> str:
         """Return a synchronous SQLAlchemy URL compatible with Alembic if needed."""
-        return self.database_url.replace("+asyncpg", "+psycopg")
+        return self.async_database_url.replace("+asyncpg", "+psycopg")
 
 
 @lru_cache(maxsize=1)

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 import app.models  # noqa: F401 - register all ORM models on Base.metadata
 from alembic import context
-from app.core.config import get_settings
+from app.core.config import get_settings, normalize_async_database_url
 from app.database.base import Base
 
 config = context.config
@@ -25,8 +25,8 @@ def get_database_url() -> str:
     """Resolve database URL from Alembic x-arg/config override or application Settings."""
     configured_url = config.get_main_option("sqlalchemy.url")
     if configured_url:
-        return configured_url
-    return get_settings().database_url
+        return normalize_async_database_url(configured_url)
+    return get_settings().async_database_url
 
 
 def run_migrations_offline() -> None:

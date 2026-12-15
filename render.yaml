@@ -1,0 +1,74 @@
+databases:
+  - name: careerpilot-staging-db
+    databaseName: careerpilot
+    postgresMajorVersion: "16"
+    plan: free
+    region: singapore
+    ipAllowList: []
+
+services:
+  - type: keyvalue
+    name: careerpilot-staging-redis
+    plan: free
+    region: singapore
+    ipAllowList: []
+    maxmemoryPolicy: noeviction
+
+  - type: web
+    name: careerpilot-staging-api
+    runtime: docker
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    region: singapore
+    plan: free
+    branch: fix/p0-security-and-reliability
+    autoDeployTrigger: checksPass
+    healthCheckPath: /api/v1/health/ready
+    envVars:
+      - key: APP_ENV
+        value: staging
+      - key: DEBUG
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: AUTH_COOKIE_SECURE
+        value: "true"
+      - key: AUTH_COOKIE_SAMESITE
+        value: lax
+      - key: ENABLE_API_DOCS
+        value: "false"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_FAIL_OPEN
+        value: "false"
+      - key: LLM_PROVIDER
+        value: heuristic
+      - key: EMBEDDING_BACKEND
+        value: hash_fallback
+      - key: CORS_ORIGINS
+        value: '["https://careerpilot-staging-ui.onrender.com"]'
+      - key: DATABASE_URL
+        fromDatabase:
+          name: careerpilot-staging-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: careerpilot-staging-redis
+          property: connectionString
+
+  - type: web
+    name: careerpilot-staging-ui
+    runtime: docker
+    dockerContext: ./frontend
+    dockerfilePath: ./frontend/Dockerfile
+    region: singapore
+    plan: free
+    branch: fix/p0-security-and-reliability
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: BACKEND_ORIGIN
+        fromService:
+          type: web
+          name: careerpilot-staging-api
+          envVarKey: RENDER_EXTERNAL_URL

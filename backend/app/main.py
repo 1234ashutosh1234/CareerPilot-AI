@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     """Build and configure the FastAPI application instance."""
     settings = get_settings()
-    configure_windows_event_loop_policy(settings.database_url)
+    configure_windows_event_loop_policy(settings.async_database_url)
     configure_logging(
         log_level=settings.log_level,
         json_logs=settings.app_env in {"staging", "production"},
