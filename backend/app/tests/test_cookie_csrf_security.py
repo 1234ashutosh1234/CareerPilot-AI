@@ -71,41 +71,56 @@ async def test_cookie_attributes_in_development_and_production(
     # 2. Production cookie config validation: rejects AUTH_COOKIE_SECURE=false and enforces Secure
     with pytest.raises(ValidationError):
         Settings(
+            _env_file=None,
             app_env="production",
             secret_key="9fK2mP7qW4zX8vL3nB6cR1tY5hJ0dG4sA9eU2iO7pM",
             auth_cookie_secure=False,
         )
 
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SECRET_KEY", "9fK2mP7qW4zX8vL3nB6cR1tY5hJ0dG4sA9eU2iO7pM")
     monkeypatch.setenv("CORS_ORIGINS", '["https://app.careerpilot.example"]')
+    monkeypatch.setenv(
+        "CORS_ALLOW_METHODS",
+        '["GET","POST","PUT","PATCH","DELETE","OPTIONS"]',
+    )
+    monkeypatch.setenv(
+        "CORS_ALLOW_HEADERS",
+        '["Authorization","Content-Type","X-Request-ID","X-CSRF-Token"]',
+    )
+    monkeypatch.setenv("AUTH_COOKIE_SAMESITE", "lax")
     monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("ENABLE_API_DOCS", raising=False)
     get_settings.cache_clear()
-    prod_settings = get_settings()
-    assert prod_settings.cookie_secure is True
-    assert prod_settings.auth_cookie_samesite == "lax"
+    try:
+        prod_settings = get_settings()
+        assert prod_settings.cookie_secure is True
+        assert prod_settings.auth_cookie_samesite == "lax"
 
-    prod_app = create_app()
-    # Reuse the active client's overridden DB dependency so login hits the test DB
-    from app.database.session import get_db
+        prod_app = create_app()
+        # Reuse the active client's overridden DB dependency so login hits the test DB
+        from app.database.session import get_db
 
-    prod_app.dependency_overrides[get_db] = client._transport.app.dependency_overrides[get_db]  # type: ignore[attr-defined]
-    async with AsyncClient(
-        transport=ASGITransport(app=prod_app),
-        base_url="https://app.careerpilot.example",
-    ) as prod_client:
-        prod_login = await prod_client.post(
-            "/api/v1/auth/login",
-            json={"email": "cookieattrs@example.com", "password": "StrongPassword123!"},
-            headers={"Origin": "https://app.careerpilot.example"},
-        )
-        assert prod_login.status_code == 200
-        prod_cookies = prod_login.headers.get_list("set-cookie")
-        for cookie_name in ("cp_access", "cp_refresh", "cp_csrf"):
-            hdr = _find_set_cookie(prod_cookies, cookie_name)
-            assert "; Secure" in hdr
-            assert "Domain=" not in hdr
-            assert "samesite=lax" in hdr.lower()
+        prod_app.dependency_overrides[get_db] = client._transport.app.dependency_overrides[get_db]  # type: ignore[attr-defined]
+        async with AsyncClient(
+            transport=ASGITransport(app=prod_app),
+            base_url="https://app.careerpilot.example",
+        ) as prod_client:
+            prod_login = await prod_client.post(
+                "/api/v1/auth/login",
+                json={"email": "cookieattrs@example.com", "password": "StrongPassword123!"},
+                headers={"Origin": "https://app.careerpilot.example"},
+            )
+            assert prod_login.status_code == 200
+            prod_cookies = prod_login.headers.get_list("set-cookie")
+            for cookie_name in ("cp_access", "cp_refresh", "cp_csrf"):
+                hdr = _find_set_cookie(prod_cookies, cookie_name)
+                assert "; Secure" in hdr
+                assert "Domain=" not in hdr
+                assert "samesite=lax" in hdr.lower()
+    finally:
+        get_settings.cache_clear()
 
 
 async def test_csrf_and_origin_enforcement_on_all_state_changing_methods(
