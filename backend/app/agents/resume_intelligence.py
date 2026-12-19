@@ -15,9 +15,14 @@ from app.schemas.resume import (
     EducationItemSchema,
     ExperienceItemSchema,
     ExtractedResumeSchema,
+    LeadershipItemSchema,
     ProjectItemSchema,
 )
-from app.services.resume_parser import ResumeSection
+from app.services.resume_parser import (
+    ResumeSection,
+    extract_project_title,
+    split_project_blocks,
+)
 
 logger = get_logger(__name__)
 
@@ -25,10 +30,62 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}")
 LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-]+/?", re.I)
 GITHUB_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9_-]+/?", re.I)
+URL_RE = re.compile(
+    r"(?:https?://\S+|(?:www\.)?(?:github|gitlab|bitbucket)\.[A-Za-z]{2,}/\S+)",
+    re.I,
+)
 CGPA_RE = re.compile(
-    r"(?:CGPA|GPA)\s*[:\-]?\s*(\d(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?))?)", re.I
+    r"(?:CGPA|GPA)\s*[:\-]?\s*(\d(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?))?)",
+    re.I,
 )
 YEAR_RE = re.compile(r"\b(20[0-3]\d|19[89]\d)\b")
+EXPECTED_YEAR_RE = re.compile(
+    r"\b(?:expected(?:\s+graduation)?|graduation(?:\s+year)?|graduating)\s*[:\-]?\s*"
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+)?"
+    r"(20[0-3]\d)\b",
+    re.I,
+)
+_DATE_TOKEN = (
+    r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{4}|"
+    r"(?:spring|summer|fall|autumn|winter)\s+\d{4}|\d{1,2}/\d{4}|\d{4})"
+)
+DATE_RANGE_RE = re.compile(
+    rf"\b({_DATE_TOKEN})\s*[-–—]+\s*({_DATE_TOKEN}|present|current|ongoing)\b",
+    re.I,
+)
+DATE_RANGE_TO_RE = re.compile(
+    rf"\b({_DATE_TOKEN})\s+to\s+({_DATE_TOKEN}|present|current|ongoing)\b",
+    re.I,
+)
+SINGLE_DATE_RE = re.compile(rf"\b({_DATE_TOKEN})\b", re.I)
+_BULLET_STRIP_RE = re.compile(r"^\s*(?:[•●▪▫◦\-*–—]|\d+[.)]|\[\d+\])\s+")
+_DEGREE_LINE_RE = re.compile(
+    r"\b(?:bachelor(?:'s)?(?:\s+of\s+[a-z&.]+)?|master(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
+    r"doctor\s+of\s+[a-z&.]+|associate(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
+    r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|b\.?\s*s\.?|b\.?\s*a\.?|b\.?\s*com\.?|b\.?\s*c\.?\s*a\.?|"
+    r"m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?|m\.?\s*s\.?|m\.?\s*b\.?\s*a\.?|m\.?\s*c\.?\s*a\.?|"
+    r"ph\.?\s*d\.?|diploma|class\s+(?:xii|xi|x|12th|10th)|"
+    r"higher\s+secondary|senior\s+secondary|hsc|ssc)\b",
+    re.I,
+)
+_INSTITUTION_HINT_RE = re.compile(
+    r"\b(?:university|institute|college|school|academy|polytechnic|"
+    r"iit|nit|iiit|bits|vit|mit)\b",
+    re.I,
+)
+_CERT_TIER_WORDS = {
+    "associate",
+    "professional",
+    "specialty",
+    "foundational",
+    "fundamentals",
+    "practitioner",
+    "expert",
+    "developer",
+    "architect",
+    "administrator",
+    "engineer",
+}
 
 KNOWN_LANGUAGES = [
     "Python",
@@ -107,15 +164,15 @@ SYSTEM_PROMPT = """You are the CareerPilot AI Resume Intelligence Agent.
 Extract structured candidate information ONLY from the provided resume sections.
 
 STRICT RULES:
-1. Do NOT invent, assume, or fabricate any missing facts, dates, grades, skills, or roles.
+1. Do NOT invent, assume, or fabricate missing facts, dates, URLs, issuers, grades, or roles.
 2. If a field is not explicitly present in the resume text, return null or an empty list [].
-3. For every education, experience, internship, project, certification, and achievement entry,
-   preserve `source_section` (the section heading) and a concise verbatim `evidence_text` snippet.
+3. For every education, experience, internship, project, certification, achievement, and
+   leadership entry, preserve `source_section` and a concise verbatim `evidence_text` snippet.
 4. Return valid JSON matching the exact schema keys:
    candidate_name, contact_details {email, phone, location, linkedin, github, portfolio},
    headline, summary, education, graduation_year, cgpa, programming_languages, frameworks,
    databases, ai_ml_skills, internship_experience, experience, projects, certifications,
-   achievements."""
+   achievements, leadership."""
 
 
 class ResumeIntelligenceAgent:
@@ -241,14 +298,18 @@ class ResumeIntelligenceAgent:
         ai_ml_skills = _match_keywords(raw_text, KNOWN_AI_ML)
 
         internships = _extract_experience(by_name.get("internships", []), force_internship=True)
-        work_exp = _extract_experience(by_name.get("experience", []), force_internship=False)
-        for item in list(work_exp):
-            if item.is_internship:
+        raw_work_exp = _extract_experience(by_name.get("experience", []), force_internship=False)
+        work_exp: list[ExperienceItemSchema] = []
+        for item in raw_work_exp:
+            if item.is_internship and item.employment_type != "full_time":
                 internships.append(item)
+            else:
+                work_exp.append(item)
 
         projects = _extract_projects(by_name.get("projects", []))
         certifications = _extract_certifications(by_name.get("certifications", []))
         achievements = _extract_achievements(by_name.get("achievements", []))
+        leadership = _extract_leadership(by_name.get("leadership", []))
 
         return ExtractedResumeSchema(
             candidate_name=candidate_name,
@@ -266,6 +327,7 @@ class ResumeIntelligenceAgent:
             projects=projects,
             certifications=certifications,
             achievements=achievements,
+            leadership=leadership,
             extraction_provider="heuristic",
             warnings=warnings or [],
         )
@@ -303,41 +365,317 @@ def _match_keywords(text: str, candidates: list[str]) -> list[str]:
     found: list[str] = []
     for kw in candidates:
         escaped = re.escape(kw)
-        pattern = re.compile(rf"(?<!\w){escaped}(?!\w)", re.I)
+        pattern = re.compile(
+            rf"(?<![\w+#])(?<![A-Za-z]\.){escaped}(?![\w+#])(?!\.[A-Za-z])",
+            re.I,
+        )
         if pattern.search(text):
             found.append(kw)
     return found
 
 
-def _split_blocks(content: str) -> list[list[str]]:
+def _strip_bullet(line: str) -> str:
+    return _BULLET_STRIP_RE.sub("", line.strip()).strip()
+
+
+def _is_bullet_line(line: str) -> bool:
+    return bool(re.match(r"^\s*[•●▪▫◦\-*–—]\s+\S+", line))
+
+
+def _dedupe_preserve_order(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in values:
+        clean = item.strip()
+        if not clean:
+            continue
+        lowered = clean.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            result.append(clean)
+    return result
+
+
+def _extract_date_range(text: str) -> tuple[str | None, str | None, str | None]:
+    for pattern in (DATE_RANGE_RE, DATE_RANGE_TO_RE):
+        match = pattern.search(text)
+        if match:
+            return match.group(1).strip(), match.group(2).strip(), match.group(0)
+    return None, None, None
+
+
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\b(?:inc|incorporated|llc|llp|ltd|limited|corp|corporation|gmbh|pvt\.?\s*ltd|plc|co)\b\.?",
+    re.I,
+)
+_EXPERIENCE_ROLE_WORDS_RE = re.compile(
+    r"\b(?:intern|internship|engineer|developer|architect|analyst|manager|lead|consultant|"
+    r"scientist|specialist|associate|trainee|director)\b",
+    re.I,
+)
+_CERT_EXAM_CODE_RE = re.compile(r"^(?=.*\d)[A-Z0-9][A-Z0-9\-/.]{1,19}$", re.I)
+
+
+def _looks_like_location(segment: str) -> bool:
+    candidate = re.sub(r"^location\s*:\s*", "", segment.strip(), flags=re.I).strip()
+    if not candidate or len(candidate) > 60:
+        return False
+    if _DEGREE_LINE_RE.search(candidate) or CGPA_RE.search(candidate) or YEAR_RE.search(candidate):
+        return False
+    if _INSTITUTION_HINT_RE.search(candidate) or "http" in candidate.lower():
+        return False
+    if _COMPANY_SUFFIX_RE.search(candidate):
+        return False
+    if re.match(r"^location\s*:", segment.strip(), re.I):
+        return True
+    if candidate.lower() in {"remote", "hybrid", "onsite", "on-site"}:
+        return True
+    parts = [p.strip() for p in candidate.split(",") if p.strip()]
+    return len(parts) in {2, 3} and all(
+        len(p.split()) <= 3 and p[0].isupper() for p in parts
+    )
+
+
+def _looks_like_single_city_segment(segment: str) -> bool:
+    candidate = re.sub(r"^location\s*:\s*", "", segment.strip(), flags=re.I).strip()
+    if not candidate or len(candidate) > 40 or "," in candidate:
+        return False
+    if any(ch.isdigit() for ch in candidate) or "@" in candidate or "http" in candidate.lower():
+        return False
+    if (
+        _COMPANY_SUFFIX_RE.search(candidate)
+        or _INSTITUTION_HINT_RE.search(candidate)
+        or _EXPERIENCE_ROLE_WORDS_RE.search(candidate)
+        or _DEGREE_LINE_RE.search(candidate)
+    ):
+        return False
+    words = candidate.split()
+    return 1 <= len(words) <= 3 and candidate[0].isupper()
+
+
+def _split_trailing_location(text: str) -> tuple[str, str | None]:
+    if "," not in text:
+        return text.strip(), None
+    if _COMPANY_SUFFIX_RE.search(text.strip()):
+        head_check, tail_check = text.rsplit(",", 1)
+        if _COMPANY_SUFFIX_RE.fullmatch(tail_check.strip()):
+            return text.strip(), None
+    head, tail = text.rsplit(",", 1)
+    tail_clean = tail.strip()
+    if _COMPANY_SUFFIX_RE.search(tail_clean):
+        return text.strip(), None
+    if "," in head:
+        head2, city = head.rsplit(",", 1)
+        loc_candidate = f"{city.strip()}, {tail_clean}"
+        if _looks_like_location(loc_candidate):
+            return head2.strip(), loc_candidate
+    if tail_clean.lower() in {"india", "usa", "uk", "canada", "germany", "singapore", "remote"} or (
+        len(tail_clean) == 2 and tail_clean.isupper()
+    ):
+        if "," in head:
+            inst_part, city_part = head.rsplit(",", 1)
+            return inst_part.strip(), f"{city_part.strip()}, {tail_clean}"
+        return head.strip(), tail_clean
+    return text.strip(), None
+
+
+def _split_education_blocks(content: str) -> list[list[str]]:
     blocks: list[list[str]] = []
     current: list[str] = []
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped:
+
+    def _has_degree_or_grade(lines: list[str]) -> bool:
+        joined = "\n".join(lines)
+        return bool(_DEGREE_LINE_RE.search(joined) or CGPA_RE.search(joined))
+
+    raw_lines = content.splitlines()
+    for idx, raw in enumerate(raw_lines):
+        line = raw.strip()
+        if not line:
             if current:
                 blocks.append(current)
                 current = []
+            continue
+
+        # Peek at the next non-empty line before a blank line to detect standalone university lines.
+        next_in_block: str | None = None
+        for upcoming in raw_lines[idx + 1 :]:
+            u = upcoming.strip()
+            if not u:
+                break
+            next_in_block = u
+            break
+
+        next_has_degree_or_grade = bool(
+            next_in_block
+            and (_DEGREE_LINE_RE.search(next_in_block) or CGPA_RE.search(next_in_block))
+        )
+        current_has_university = any("university" in item.lower() for item in current)
+        is_affiliated_univ_line = (
+            "university" in line.lower()
+            and not _DEGREE_LINE_RE.search(line)
+            and not current_has_university
+            and not next_has_degree_or_grade
+        )
+
+        if (
+            current
+            and _has_degree_or_grade(current)
+            and _INSTITUTION_HINT_RE.search(line)
+            and not re.match(r"^(?:affiliated\s+to|university\s*:)", line, re.I)
+            and not _DEGREE_LINE_RE.search(line)
+            and not is_affiliated_univ_line
+        ):
+            blocks.append(current)
+            current = [line]
         else:
-            current.append(stripped)
+            current.append(line)
     if current:
         blocks.append(current)
     return blocks
 
 
+def _split_degree_and_field(segment: str) -> tuple[str | None, str | None]:
+    clean = re.sub(r"\s+", " ", segment).strip(" ,|-–—")
+    if not clean or not _DEGREE_LINE_RE.search(clean):
+        return None, None
+    # Strip trailing graduation/date/CGPA noise from a mixed degree line.
+    clean = EXPECTED_YEAR_RE.sub("", clean)
+    clean = CGPA_RE.sub("", clean)
+    clean = DATE_RANGE_RE.sub("", clean)
+    clean = DATE_RANGE_TO_RE.sub("", clean)
+    clean = re.sub(r"\b(?:graduation\s+year|expected)\b.*", "", clean, flags=re.I)
+    clean = clean.strip(" ,|-–—:")
+    if not clean or not _DEGREE_LINE_RE.search(clean):
+        return None, None
+
+    in_match = re.match(
+        r"^((?:.*?\b)?(?:bachelor(?:'s)?(?:\s+of\s+[a-z&.]+)?|master(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
+        r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|b\.?\s*s\.?|b\.?\s*a\.?|b\.?\s*com\.?|b\.?\s*c\.?\s*a\.?|"
+        r"m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?|m\.?\s*s\.?|m\.?\s*b\.?\s*a\.?|m\.?\s*c\.?\s*a\.?|"
+        r"diploma))\s+(?:in|of)\s+(.+)$",
+        clean,
+        re.I,
+    )
+    if in_match:
+        return in_match.group(1).strip(), in_match.group(2).strip(" -–—()")
+
+    paren_match = re.match(
+        r"^((?:.*?\b)?(?:bachelor(?:'s)?(?:\s+of\s+[a-z&.]+)?|master(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
+        r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?))\s*"
+        r"(?:\(([^)]+)\)|[-–—:]\s*(.+))$",
+        clean,
+        re.I,
+    )
+    if paren_match:
+        field_val = (paren_match.group(2) or paren_match.group(3) or "").strip()
+        return paren_match.group(1).strip(), (field_val or None)
+
+    return clean, None
+
+
 def _extract_education(sections: list[ResumeSection]) -> list[EducationItemSchema]:
     items: list[EducationItemSchema] = []
     for sec in sections:
-        for block in _split_blocks(sec.content):
+        for block in _split_education_blocks(sec.content):
             joined = "\n".join(block)
+            expected_match = EXPECTED_YEAR_RE.search(joined)
+            _, range_end, _ = _extract_date_range(joined)
             years = [int(y) for y in YEAR_RE.findall(joined)]
+            grad_year: int | None = None
+            if expected_match:
+                grad_year = int(expected_match.group(1))
+            elif range_end and YEAR_RE.search(range_end):
+                grad_year = int(YEAR_RE.search(range_end).group(1))  # type: ignore[union-attr]
+            elif years:
+                grad_year = max(years)
+
             cgpa_match = CGPA_RE.search(joined)
+            cgpa = cgpa_match.group(1).strip() if cgpa_match else None
+
+            institution = ""
+            university: str | None = None
+            degree: str | None = None
+            field_of_study: str | None = None
+            location: str | None = None
+
+            segments = [
+                seg.strip()
+                for line in block
+                for seg in line.split("|")
+                if seg.strip()
+            ]
+            for seg in segments:
+                univ_label = re.match(
+                    r"^(?:affiliated\s+to|university)\s*[:\-]?\s*(.+)$", seg, re.I
+                )
+                if univ_label and "university" in univ_label.group(1).lower():
+                    university = univ_label.group(1).strip()
+                    continue
+                if re.match(r"^affiliated\s+to\s+", seg, re.I):
+                    university = re.sub(r"^affiliated\s+to\s+", "", seg, flags=re.I).strip()
+                    continue
+
+                if degree is None:
+                    deg, fld = _split_degree_and_field(seg)
+                    if deg is not None:
+                        degree = deg
+                        field_of_study = fld
+                        continue
+
+                if (
+                    EXPECTED_YEAR_RE.fullmatch(seg)
+                    or CGPA_RE.fullmatch(seg)
+                    or DATE_RANGE_RE.fullmatch(seg)
+                    or re.fullmatch(r"(?:expected\s+)?20[0-3]\d", seg, re.I)
+                ):
+                    continue
+
+                if _looks_like_location(seg):
+                    location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
+                    continue
+
+                if not institution:
+                    clean_inst = DATE_RANGE_RE.sub("", seg)
+                    clean_inst = EXPECTED_YEAR_RE.sub("", clean_inst).strip(" ,|-–—")
+                    inst_name, trailing_loc = _split_trailing_location(clean_inst)
+                    institution = inst_name or clean_inst
+                    if trailing_loc and not location:
+                        location = trailing_loc
+                    continue
+
+                if (
+                    university is None
+                    and "university" in seg.lower()
+                    and not _DEGREE_LINE_RE.search(seg)
+                ):
+                    clean_univ, trailing_loc = _split_trailing_location(seg)
+                    university = clean_univ
+                    if trailing_loc and not location:
+                        location = trailing_loc
+                elif (
+                    university is None
+                    and "university" in institution.lower()
+                    and re.search(r"\b(?:college|institute|school|academy)\b", seg, re.I)
+                    and not _DEGREE_LINE_RE.search(seg)
+                ):
+                    university = institution
+                    clean_inst, trailing_loc = _split_trailing_location(seg)
+                    institution = clean_inst or seg
+                    if trailing_loc and not location:
+                        location = trailing_loc
+
+            if not institution:
+                institution = block[0]
+
             items.append(
                 EducationItemSchema(
-                    institution=block[0],
-                    degree=block[1] if len(block) > 1 else None,
-                    graduation_year=max(years) if years else None,
-                    cgpa=cgpa_match.group(1).strip() if cgpa_match else None,
+                    institution=institution,
+                    university=university,
+                    degree=degree,
+                    field_of_study=field_of_study,
+                    graduation_year=grad_year,
+                    cgpa=cgpa,
+                    location=location,
                     evidence_text=joined[:400],
                     source_section=sec.original_heading,
                 )
@@ -345,28 +683,186 @@ def _extract_education(sections: list[ResumeSection]) -> list[EducationItemSchem
     return items
 
 
+def _split_experience_blocks(content: str) -> list[list[str]]:
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    raw_lines = content.splitlines()
+    for idx, raw in enumerate(raw_lines):
+        line = raw.strip()
+        if not line:
+            if current:
+                blocks.append(current)
+                current = []
+            continue
+
+        next_in_block = ""
+        for upcoming in raw_lines[idx + 1 :]:
+            u = upcoming.strip()
+            if not u:
+                break
+            next_in_block = u
+            break
+
+        has_bullets = any(_is_bullet_line(item) for item in current)
+        bullet_is_header = bool(
+            _is_bullet_line(line) and current and "|" in line and DATE_RANGE_RE.search(line)
+        )
+        two_line_header = bool(
+            next_in_block
+            and not _is_bullet_line(next_in_block)
+            and not line.endswith(".")
+            and len(line.split()) <= 8
+            and (
+                "|" in next_in_block
+                or bool(re.search(r"\s+[-–—]\s+", next_in_block))
+                or bool(DATE_RANGE_RE.search(next_in_block))
+            )
+        )
+        is_new_header = bullet_is_header or (
+            not _is_bullet_line(line)
+            and current
+            and has_bullets
+            and (
+                "|" in line
+                or " - " in line
+                or " — " in line
+                or " – " in line
+                or bool(re.search(r"\s+at\s+", line, re.I))
+                or bool(DATE_RANGE_RE.search(line))
+                or two_line_header
+            )
+        )
+        if is_new_header:
+            blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
 def _extract_experience(
     sections: list[ResumeSection], *, force_internship: bool
 ) -> list[ExperienceItemSchema]:
     items: list[ExperienceItemSchema] = []
     for sec in sections:
-        for block in _split_blocks(sec.content):
-            header = block[0]
-            bullets = [line.lstrip("•-* ").strip() for line in block[1:] if line.strip()]
-            is_intern = force_internship or ("intern" in header.lower())
-            company = header
-            role = None
-            if " - " in header:
-                parts = header.split(" - ", 1)
-                role, company = parts[0].strip(), parts[1].strip()
-            elif " at " in header.lower():
-                parts = re.split(r"\s+at\s+", header, maxsplit=1, flags=re.I)
-                role, company = parts[0].strip(), parts[1].strip()
+        for block in _split_experience_blocks(sec.content):
+            header_lines: list[str] = []
+            bullets: list[str] = []
+            description_lines: list[str] = []
+
+            for line_idx, line in enumerate(block):
+                if line_idx == 0 and _is_bullet_line(line):
+                    header_lines.append(_strip_bullet(line))
+                elif _is_bullet_line(line):
+                    bullets.append(_strip_bullet(line))
+                elif not header_lines or (
+                    not bullets
+                    and len(header_lines) == 1
+                    and (
+                        DATE_RANGE_RE.search(line)
+                        or "|" in line
+                        or _looks_like_location(line)
+                        or len(line.split()) <= 8
+                    )
+                    and not line.endswith(".")
+                ):
+                    header_lines.append(line)
+                else:
+                    description_lines.append(line)
+
+            header_text = " | ".join(header_lines)
+            lowered_header = header_text.lower()
+
+            explicit_full_time = bool(
+                re.search(r"\b(?:full[\s-]+time|fte)\b", lowered_header)
+            )
+            explicit_intern = bool(
+                re.search(r"\b(?:intern(?:ship)?|industrial\s+training|trainee)\b", lowered_header)
+            )
+            is_intern = (force_internship or explicit_intern) and not explicit_full_time
+
+            employment_type: str | None = None
+            if explicit_full_time:
+                employment_type = "full_time"
+            elif is_intern:
+                employment_type = "internship"
+            elif re.search(r"\bcontract\b", lowered_header):
+                employment_type = "contract"
+            elif re.search(r"\bpart[\s-]+time\b", lowered_header):
+                employment_type = "part_time"
+            elif not force_internship:
+                employment_type = "full_time"
+
+            start_date: str | None = None
+            end_date: str | None = None
+            location: str | None = None
+            role: str | None = None
+            company: str = ""
+
+            non_meta_segments: list[str] = []
+            for seg in [s.strip() for s in header_text.split("|") if s.strip()]:
+                s_date, e_date, span = _extract_date_range(seg)
+                if span:
+                    start_date = start_date or s_date
+                    end_date = end_date or e_date
+                    seg = seg.replace(span, "").strip(" ,|-–—()")
+                if not seg:
+                    continue
+                if re.fullmatch(
+                    r"\(?(?:full[\s-]+time|part[\s-]+time|contract|fte|internship)\)?",
+                    seg,
+                    re.I,
+                ):
+                    continue
+                if _looks_like_location(seg):
+                    location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
+                    continue
+                non_meta_segments.append(seg)
+
+            primary = non_meta_segments[0] if non_meta_segments else block[0]
+            if len(non_meta_segments) >= 2:
+                role = non_meta_segments[0]
+                company = non_meta_segments[1]
+                if location is None and len(non_meta_segments) >= 3:
+                    for extra_seg in non_meta_segments[2:]:
+                        if _looks_like_single_city_segment(extra_seg):
+                            location = extra_seg
+                            break
+            elif re.search(r"\s+[-–—]\s+", primary):
+                left, right = re.split(r"\s+[-–—]\s+", primary, maxsplit=1)
+                role, company = left.strip(), right.strip()
+            elif re.search(r"\s+at\s+", primary, re.I):
+                left, right = re.split(r"\s+at\s+", primary, maxsplit=1, flags=re.I)
+                role, company = left.strip(), right.strip()
+            else:
+                company = primary
+
+            company_clean, trailing_loc = _split_trailing_location(company)
+            company = company_clean or company
+            if trailing_loc and not location:
+                location = trailing_loc
+
+            if role:
+                role = re.sub(
+                    r"\s*\((?:full[\s-]+time|part[\s-]+time|contract|fte)\)\s*",
+                    "",
+                    role,
+                    flags=re.I,
+                ).strip()
+
+            description = " ".join(description_lines).strip() or None
             items.append(
                 ExperienceItemSchema(
                     company=company,
                     role=role,
+                    start_date=start_date,
+                    end_date=end_date,
+                    location=location,
                     is_internship=is_intern,
+                    employment_type=employment_type,
+                    description=description,
                     bullets=bullets,
                     evidence_text="\n".join(block)[:500],
                     source_section=sec.original_heading,
@@ -378,15 +874,103 @@ def _extract_experience(
 def _extract_projects(sections: list[ResumeSection]) -> list[ProjectItemSchema]:
     items: list[ProjectItemSchema] = []
     all_tech = KNOWN_LANGUAGES + KNOWN_FRAMEWORKS + KNOWN_DATABASES + KNOWN_AI_ML
+    tech_label_re = re.compile(
+        r"^(?:tech(?:nologies)?(?:\s+stack|\s+used)?|stack|tools?|built\s+with)\s*:\s*(.+)$",
+        re.I,
+    )
+    desc_label_re = re.compile(r"^(?:description|overview|summary)\s*:\s*(.+)$", re.I)
+    link_label_re = re.compile(
+        r"^(?:links?|urls?|github|repo(?:sitory)?|demo|live(?:\s+demo)?)\s*:\s*(.+)$",
+        re.I,
+    )
+    date_label_re = re.compile(r"^(?:dates?|duration|timeline)\s*:\s*(.+)$", re.I)
+
     for sec in sections:
-        for block in _split_blocks(sec.content):
+        for block in split_project_blocks(sec.content):
             joined = "\n".join(block)
-            bullets = [line.lstrip("•-* ").strip() for line in block[1:] if line.strip()]
+            title = extract_project_title(block[0])
+            link_match = URL_RE.search(joined)
+            link = link_match.group(0).rstrip(".,);]") if link_match else None
+
+            dates: str | None = None
+            start_date, end_date, span = _extract_date_range(block[0])
+            if span:
+                dates = f"{start_date} - {end_date}" if end_date else start_date
+            elif paren_year := re.search(
+                r"\(((?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+)?"
+                r"20[0-3]\d|(?:spring|summer|fall|autumn|winter)\s+20[0-3]\d)\)",
+                block[0],
+                re.I,
+            ):
+                dates = paren_year.group(1).strip()
+
+            explicit_tech: list[str] = []
+            if "|" in block[0]:
+                for seg in [s.strip() for s in block[0].split("|")[1:] if s.strip()]:
+                    if URL_RE.search(seg):
+                        continue
+                    _, _, seg_span = _extract_date_range(seg)
+                    if seg_span and seg == seg_span:
+                        continue
+                    if seg_span:
+                        dates = dates or seg_span
+                        seg = seg.replace(seg_span, "").strip(" ,-")
+                    if seg:
+                        explicit_tech.extend(
+                            part.strip() for part in re.split(r"[,/;]", seg) if part.strip()
+                        )
+
+            description_parts: list[str] = []
+            bullets: list[str] = []
+
+            for raw_line in block[1:]:
+                clean_line = (
+                    _strip_bullet(raw_line) if _is_bullet_line(raw_line) else raw_line.strip()
+                )
+                if not clean_line:
+                    continue
+
+                if tech_match := tech_label_re.match(clean_line):
+                    explicit_tech.extend(
+                        part.strip()
+                        for part in re.split(r"[,|/;•]", tech_match.group(1))
+                        if part.strip()
+                    )
+                    continue
+                if desc_match := desc_label_re.match(clean_line):
+                    description_parts.append(desc_match.group(1).strip())
+                    continue
+                if link_label_match := link_label_re.match(clean_line):
+                    url_in_label = URL_RE.search(link_label_match.group(1))
+                    if url_in_label and link is None:
+                        link = url_in_label.group(0).rstrip(".,);]")
+                    continue
+                if date_label_match := date_label_re.match(clean_line):
+                    dates = dates or date_label_match.group(1).strip()
+                    continue
+                if URL_RE.fullmatch(clean_line):
+                    continue
+                if _is_bullet_line(raw_line):
+                    bullets.append(clean_line)
+                    continue
+
+                _, _, line_span = _extract_date_range(clean_line)
+                if line_span and clean_line == line_span:
+                    dates = dates or line_span
+                    continue
+                description_parts.append(clean_line)
+
+            keyword_tech = _match_keywords(joined, all_tech)
+            technologies = _dedupe_preserve_order([*explicit_tech, *keyword_tech])
+            description = " ".join(description_parts).strip() or None
+
             items.append(
                 ProjectItemSchema(
-                    name=block[0].lstrip("•-* ").strip(),
-                    description=bullets[0] if bullets else None,
-                    technologies=_match_keywords(joined, all_tech),
+                    name=title,
+                    description=description,
+                    technologies=technologies,
+                    link=link,
+                    dates=dates,
                     bullets=bullets,
                     evidence_text=joined[:500],
                     source_section=sec.original_heading,
@@ -399,14 +983,57 @@ def _extract_certifications(sections: list[ResumeSection]) -> list[Certification
     items: list[CertificationItemSchema] = []
     for sec in sections:
         for line in sec.content.splitlines():
-            clean = line.lstrip("•-* ").strip()
+            clean = _strip_bullet(line)
             if not clean:
                 continue
-            year_match = YEAR_RE.search(clean)
+
+            year: str | None = None
+            issuer: str | None = None
+            name = clean
+
+            # Extract trailing or parenthesized year cleanly.
+            paren_year = re.search(r"\(([^)]*?\b(20[0-3]\d|19[89]\d)\b[^)]*)\)\s*$", name)
+            if paren_year:
+                year = paren_year.group(2)
+                inner = paren_year.group(1).replace(year, "").strip(" ,|-–—")
+                if inner and not inner.lower().startswith("expected"):
+                    issuer = inner
+                name = name[: paren_year.start()].strip(" ,|-–—")
+            else:
+                year_match = re.search(r"(?:[|,\-–—]\s*|\s+)(20[0-3]\d|19[89]\d)\s*$", name)
+                if year_match:
+                    year = year_match.group(1)
+                    name = name[: year_match.start()].strip(" ,|-–—")
+
+            if "|" in name:
+                parts = [p.strip() for p in name.split("|") if p.strip()]
+                if len(parts) >= 2:
+                    name = parts[0]
+                    issuer = issuer or parts[1]
+            elif by_match := re.match(r"^(.+?)\s+(?:issued\s+)?by\s+(.+)$", name, re.I):
+                name = by_match.group(1).strip(" ,|-–—")
+                issuer = issuer or by_match.group(2).strip(" ,|-–—")
+            elif dash_match := re.match(r"^(.+?)\s+[-–—]\s+(.+)$", name):
+                right = dash_match.group(2).strip()
+                if right.lower() not in _CERT_TIER_WORDS and not any(
+                    right.lower().endswith(tier) for tier in _CERT_TIER_WORDS
+                ):
+                    name = dash_match.group(1).strip()
+                    issuer = issuer or right
+            elif paren_issuer := re.match(r"^(.+?)\s*\(([^)]+)\)\s*$", name):
+                candidate_issuer = paren_issuer.group(2).strip()
+                if (
+                    candidate_issuer.lower() not in _CERT_TIER_WORDS
+                    and not _CERT_EXAM_CODE_RE.fullmatch(candidate_issuer)
+                ):
+                    name = paren_issuer.group(1).strip()
+                    issuer = issuer or candidate_issuer
+
             items.append(
                 CertificationItemSchema(
-                    name=clean,
-                    year=year_match.group(1) if year_match else None,
+                    name=name,
+                    issuer=issuer,
+                    year=year,
                     evidence_text=clean,
                     source_section=sec.original_heading,
                 )
@@ -416,15 +1043,166 @@ def _extract_certifications(sections: list[ResumeSection]) -> list[Certification
 
 def _extract_achievements(sections: list[ResumeSection]) -> list[AchievementItemSchema]:
     items: list[AchievementItemSchema] = []
+    nested_glyph_re = re.compile(r"^\s*[◦○▪▫]\s+")
     for sec in sections:
-        for line in sec.content.splitlines():
-            clean = line.lstrip("•-* ").strip()
-            if not clean:
+        entries: list[list[str]] = []
+        current: list[str] = []
+        for raw in sec.content.splitlines():
+            line = raw.strip()
+            if not line:
+                if current:
+                    entries.append(current)
+                    current = []
                 continue
+            indent = len(raw) - len(raw.lstrip())
+            is_sub = bool(nested_glyph_re.match(line)) or (indent >= 2 and _is_bullet_line(line))
+            if is_sub and current:
+                current.append(line)
+            elif _is_bullet_line(line):
+                bullet_marker = line[0]
+                child_marker = (
+                    current[1][0] if len(current) > 1 and _is_bullet_line(current[1]) else None
+                )
+                looks_like_award_title = bool(
+                    re.match(
+                        r"^(?:winner|finalist|semi[\s-]?finalist|runner[\s-]+up|recipient|"
+                        r"champion|1st|2nd|3rd|first|second|third|gold|silver|bronze|"
+                        r"awarded|dean'?s?\s+list|best\s+(?:paper|project|performer)|"
+                        r"patent|published)\b",
+                        _strip_bullet(line),
+                        re.I,
+                    )
+                )
+                if (
+                    current
+                    and not _is_bullet_line(current[0])
+                    and not looks_like_award_title
+                    and (child_marker is None or bullet_marker == child_marker)
+                ):
+                    current.append(line)
+                else:
+                    if current:
+                        entries.append(current)
+                    current = [line]
+            else:
+                if current:
+                    entries.append(current)
+                current = [line]
+        if current:
+            entries.append(current)
+
+        for entry in entries:
+            clean_header = _strip_bullet(entry[0])
+            if not clean_header:
+                continue
+            if re.match(r"^(?:tech\s+stack|technologies|tools)\s*:", clean_header, re.I):
+                continue
+            # Avoid classifying pure employment lines with dates as achievements without evidence.
+            if DATE_RANGE_RE.search(clean_header) and re.search(
+                r"\b(?:intern|engineer|developer|analyst|manager)\b", clean_header, re.I
+            ) and not re.search(
+                r"\b(?:winner|award|prize|hackathon|finalist|scholarship|rank|honor|publication)\b",
+                clean_header,
+                re.I,
+            ):
+                continue
+
+            title = clean_header
+            description_parts: list[str] = []
+            if ": " in clean_header:
+                left, right = clean_header.split(": ", 1)
+                if len(left.split()) <= 10:
+                    title = left.strip()
+                    if right.strip():
+                        description_parts.append(right.strip())
+            elif re.search(r"\s+[—–]\s+", clean_header):
+                left, right = re.split(r"\s+[—–]\s+", clean_header, maxsplit=1)
+                title = left.strip()
+                if right.strip():
+                    description_parts.append(right.strip())
+
+            for sub_line in entry[1:]:
+                sub_clean = _strip_bullet(sub_line)
+                if sub_clean:
+                    description_parts.append(sub_clean)
+
+            description = "; ".join(description_parts).strip() or None
             items.append(
                 AchievementItemSchema(
-                    title=clean,
-                    evidence_text=clean,
+                    title=title,
+                    description=description,
+                    evidence_text="\n".join(entry)[:500],
+                    source_section=sec.original_heading,
+                )
+            )
+    return items
+
+
+def _extract_leadership(sections: list[ResumeSection]) -> list[LeadershipItemSchema]:
+    items: list[LeadershipItemSchema] = []
+    for sec in sections:
+        entries: list[list[str]] = []
+        current: list[str] = []
+        for raw in sec.content.splitlines():
+            line = raw.strip()
+            if not line:
+                if current:
+                    entries.append(current)
+                    current = []
+                continue
+            if _is_bullet_line(line):
+                if current and not _is_bullet_line(current[0]):
+                    current.append(line)
+                else:
+                    if current:
+                        entries.append(current)
+                    current = [line]
+            else:
+                if current:
+                    entries.append(current)
+                current = [line]
+        if current:
+            entries.append(current)
+
+        for entry in entries:
+            header = _strip_bullet(entry[0])
+            bullets = [_strip_bullet(item) for item in entry[1:] if _is_bullet_line(item)]
+            extra_desc = [item for item in entry[1:] if not _is_bullet_line(item)]
+            dates: str | None = None
+            start_d, end_d, span = _extract_date_range(header)
+            if span:
+                dates = f"{start_d} - {end_d}" if end_d else start_d
+                header = header.replace(span, "").strip(" ,|-–—()")
+
+            description = " ".join(extra_desc).strip() or None
+            if ": " in header:
+                left, right = header.split(": ", 1)
+                header = left.strip()
+                description = (
+                    f"{right.strip()} {description}".strip() if description else right.strip()
+                )
+
+            role = header
+            organization: str | None = None
+            if "|" in header:
+                parts = [p.strip() for p in header.split("|") if p.strip()]
+                role = parts[0]
+                organization = parts[1] if len(parts) > 1 else None
+            elif re.search(r"\s+[-–—]\s+", header):
+                left, right = re.split(r"\s+[-–—]\s+", header, maxsplit=1)
+                role, organization = left.strip(), right.strip()
+            elif ", " in header:
+                left, right = header.split(", ", 1)
+                role, organization = left.strip(), right.strip()
+
+            items.append(
+                LeadershipItemSchema(
+                    role=role,
+                    organization=organization,
+                    dates=dates,
+                    description=description,
+                    bullets=bullets,
+                    evidence_text="\n".join(entry)[:500],
                     source_section=sec.original_heading,
                 )
             )

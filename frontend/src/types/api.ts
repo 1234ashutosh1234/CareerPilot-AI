@@ -66,6 +66,7 @@ export interface ContactDetails {
 
 export interface EducationItem {
   institution: string;
+  university?: string | null;
   degree: string | null;
   field_of_study: string | null;
   graduation_year: number | null;
@@ -82,6 +83,8 @@ export interface ExperienceItem {
   end_date: string | null;
   location: string | null;
   is_internship: boolean;
+  employment_type?: string | null;
+  description?: string | null;
   bullets: string[];
   evidence_text?: string | null;
   source_section?: string | null;
@@ -92,6 +95,7 @@ export interface ProjectItem {
   description: string | null;
   technologies: string[];
   link: string | null;
+  dates?: string | null;
   bullets: string[];
   evidence_text?: string | null;
   source_section?: string | null;
@@ -108,6 +112,16 @@ export interface CertificationItem {
 export interface AchievementItem {
   title: string;
   description: string | null;
+  evidence_text?: string | null;
+  source_section?: string | null;
+}
+
+export interface LeadershipItem {
+  role: string;
+  organization: string | null;
+  dates: string | null;
+  description: string | null;
+  bullets: string[];
   evidence_text?: string | null;
   source_section?: string | null;
 }
@@ -129,6 +143,7 @@ export interface ExtractedResumeData {
   projects: ProjectItem[];
   certifications: CertificationItem[];
   achievements: AchievementItem[];
+  leadership?: LeadershipItem[];
   extraction_provider: string;
   warnings: string[];
 }
