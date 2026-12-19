@@ -157,6 +157,81 @@ describe('CareerPilot AI Frontend', () => {
     );
   });
 
+  it('synchronizes employment_type when toggling Internship role without overwriting contract roles', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(mockProfile), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const profileWithContract = {
+      ...mockProfile,
+      experience: [
+        {
+          company: 'Contract Co',
+          role: 'Platform Consultant',
+          start_date: '2024-01',
+          end_date: '2024-06',
+          location: null,
+          is_internship: false,
+          employment_type: 'contract',
+          bullets: ['Delivered migration scripts'],
+        },
+        {
+          company: 'Legacy Corp',
+          role: 'Software Engineer',
+          start_date: '2023-01',
+          end_date: '2023-12',
+          location: null,
+          is_internship: false,
+          bullets: ['Built APIs'],
+        },
+      ],
+      internship_experience: [
+        {
+          company: 'Intern Lab',
+          role: 'Backend Intern',
+          start_date: '2025-05',
+          end_date: '2025-07',
+          location: null,
+          is_internship: true,
+          employment_type: 'internship',
+          bullets: ['Built worker queues'],
+        },
+      ],
+    };
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfileEditor profile={profileWithContract} />
+      </QueryClientProvider>,
+    );
+
+    const internCheckboxes = screen.getAllByLabelText('Internship role') as HTMLInputElement[];
+    expect(internCheckboxes).toHaveLength(3);
+    // Toggle second full-time entry (legacy entry without employment_type) to internship
+    fireEvent.click(internCheckboxes[1]);
+    // Uncheck existing internship entry
+    fireEvent.click(internCheckboxes[2]);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /save profile/i })[0]);
+    await waitFor(() => {
+      expect(screen.getByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
+    });
+
+    const putCall = fetchSpy.mock.calls.find((call) => String(call[0]).includes('/api/v1/profile'));
+    expect(putCall).toBeDefined();
+    const sentBody = JSON.parse(String(putCall?.[1]?.body));
+    expect(sentBody.experience[0].employment_type).toBe('contract');
+    expect(sentBody.experience[0].is_internship).toBe(false);
+    expect(sentBody.experience[1].is_internship).toBe(true);
+    expect(sentBody.experience[1].employment_type).toBe('internship');
+    expect(sentBody.internship_experience[0].is_internship).toBe(false);
+    expect(sentBody.internship_experience[0].employment_type).toBe('full_time');
+  });
+
   it('renders ResumesPage dropzone, version history, and extracted preview', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
       const url = typeof input === 'string' ? input : input.toString();

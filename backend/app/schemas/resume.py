@@ -22,6 +22,7 @@ class EducationItemSchema(BaseModel):
     """Structured education record with source evidence."""
 
     institution: str
+    university: str | None = None
     degree: str | None = None
     field_of_study: str | None = None
     graduation_year: int | None = None
@@ -40,6 +41,8 @@ class ExperienceItemSchema(BaseModel):
     end_date: str | None = None
     location: str | None = None
     is_internship: bool = False
+    employment_type: str | None = None
+    description: str | None = None
     bullets: list[str] = Field(default_factory=list)
     evidence_text: str | None = None
     source_section: str | None = None
@@ -52,6 +55,7 @@ class ProjectItemSchema(BaseModel):
     description: str | None = None
     technologies: list[str] = Field(default_factory=list)
     link: str | None = None
+    dates: str | None = None
     bullets: list[str] = Field(default_factory=list)
     evidence_text: str | None = None
     source_section: str | None = None
@@ -76,6 +80,18 @@ class AchievementItemSchema(BaseModel):
     source_section: str | None = None
 
 
+class LeadershipItemSchema(BaseModel):
+    """Structured leadership or position-of-responsibility record."""
+
+    role: str
+    organization: str | None = None
+    dates: str | None = None
+    description: str | None = None
+    bullets: list[str] = Field(default_factory=list)
+    evidence_text: str | None = None
+    source_section: str | None = None
+
+
 class ExtractedResumeSchema(BaseModel):
     """Validated JSON schema for resume intelligence extraction."""
 
@@ -95,6 +111,7 @@ class ExtractedResumeSchema(BaseModel):
     projects: list[ProjectItemSchema] = Field(default_factory=list)
     certifications: list[CertificationItemSchema] = Field(default_factory=list)
     achievements: list[AchievementItemSchema] = Field(default_factory=list)
+    leadership: list[LeadershipItemSchema] = Field(default_factory=list)
     extraction_provider: str = "heuristic"
     warnings: list[str] = Field(default_factory=list)
 

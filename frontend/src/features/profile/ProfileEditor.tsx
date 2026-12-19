@@ -140,7 +140,18 @@ function ExperienceSection({
                       id={internId}
                       type="checkbox"
                       checked={exp.is_internship}
-                      onChange={(e) => onUpdate(entry._key, { is_internship: e.target.checked })}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        const nextEmploymentType = checked
+                          ? 'internship'
+                          : exp.employment_type && exp.employment_type !== 'internship'
+                            ? exp.employment_type
+                            : 'full_time';
+                        onUpdate(entry._key, {
+                          is_internship: checked,
+                          employment_type: nextEmploymentType,
+                        });
+                      }}
                       className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-500 focus:ring-indigo-400"
                     />
                     Internship role
@@ -290,10 +301,18 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
     const parsedYear = graduationYear.trim() ? Number(graduationYear.trim()) : null;
     const parsedSalary = desiredSalaryMin.trim() ? Number(desiredSalaryMin.trim()) : null;
     const sanitizeExperience = (list: KeyedItem<ExperienceItem>[]): ExperienceItem[] =>
-      list.map(({ data }) => ({
-        ...data,
-        bullets: cleanBullets(data.bullets),
-      }));
+      list.map(({ data }) => {
+        const syncedEmploymentType = data.is_internship
+          ? 'internship'
+          : data.employment_type === 'internship'
+            ? 'full_time'
+            : data.employment_type;
+        return {
+          ...data,
+          employment_type: syncedEmploymentType,
+          bullets: cleanBullets(data.bullets),
+        };
+      });
 
     saveMutation.mutate({
       full_name: fullName.trim() || null,
@@ -529,6 +548,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                   _key: nextClientKey(),
                   data: {
                     institution: '',
+                    university: null,
                     degree: '',
                     field_of_study: null,
                     graduation_year: null,
@@ -572,6 +592,15 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                     value={edu.institution}
                     onChange={(e) =>
                       updateKeyedItem(setEducation, entry._key, { institution: e.target.value })
+                    }
+                  />
+                  <Input
+                    label="University"
+                    value={edu.university ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setEducation, entry._key, {
+                        university: e.target.value || null,
+                      })
                     }
                   />
                   <Input
@@ -642,6 +671,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                 end_date: null,
                 location: null,
                 is_internship: false,
+                employment_type: 'full_time',
                 bullets: [],
               },
             },
@@ -670,6 +700,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                 end_date: null,
                 location: null,
                 is_internship: true,
+                employment_type: 'internship',
                 bullets: [],
               },
             },
@@ -696,6 +727,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                     description: null,
                     technologies: [],
                     link: null,
+                    dates: null,
                     bullets: [],
                   },
                 },
@@ -752,6 +784,14 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
                       updateKeyedItem(setProjects, entry._key, { link: e.target.value || null })
                     }
                     placeholder="https://github.com/..."
+                  />
+                  <Input
+                    label="Project Dates"
+                    value={proj.dates ?? ''}
+                    onChange={(e) =>
+                      updateKeyedItem(setProjects, entry._key, { dates: e.target.value || null })
+                    }
+                    placeholder="Jan 2025 – Mar 2025"
                   />
                 </div>
                 <Input
