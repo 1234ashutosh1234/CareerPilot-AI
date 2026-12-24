@@ -616,7 +616,7 @@ export function ProfileEditor({
                             : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-indigo-400'
                         }`}
                       >
-                        <span>{skill}</span>
+                        <span>{skill}</span>{' '}
                         <span className="text-[10px] opacity-80">
                           {isConfirmed ? 'Confirmed' : 'Confirm'}
                         </span>
