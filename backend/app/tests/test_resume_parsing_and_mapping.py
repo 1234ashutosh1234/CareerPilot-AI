@@ -1,8 +1,10 @@
 """Deterministic regression tests for resume sectioning, extraction, chunking, and mapping."""
 
+from io import BytesIO
 from typing import Any
 from uuid import UUID, uuid4
 
+import docx
 import pymupdf
 import pytest
 from httpx import AsyncClient
@@ -781,3 +783,2668 @@ async def test_achievement_title_and_descriptive_bullets_remain_grouped() -> Non
         == "Selected top 5 nationwide for distributed storage contribution"
     )
     assert parsed.achievements[2].title == "Recipient, Merit Scholarship 2023"
+
+
+def test_descriptive_project_and_skill_headings_preserve_original_and_reject_prose() -> None:
+    for heading in (
+        "0-TO-1 PRODUCT & SYSTEMS PROJECTS",
+        "PRODUCT & TECHNICAL PROJECTS",
+        "SELECTED AI & ENGINEERING PROJECTS",
+    ):
+        raw = "\n".join(
+            [
+                heading,
+                "PulseWatch",
+                "Tech Stack: Python, FastAPI",
+                "- Built distributed alerting pipeline.",
+            ]
+        )
+        sections = split_into_sections(raw)
+        assert len(sections) == 1
+        assert sections[0].canonical_name == "projects"
+        assert sections[0].original_heading == heading
+
+    skills_raw = "\n".join(
+        [
+            "PRODUCT & TECHNICAL SKILLS",
+            "Python, FastAPI, PostgreSQL, React",
+        ]
+    )
+    skill_sections = split_into_sections(skills_raw)
+    assert len(skill_sections) == 1
+    assert skill_sections[0].canonical_name == "skills"
+    assert skill_sections[0].original_heading == "PRODUCT & TECHNICAL SKILLS"
+
+    # Prose sentences containing "projects" or "skills" must not be treated as headings.
+    prose_raw = "\n".join(
+        [
+            "SUMMARY",
+            "Worked on several distributed systems projects across backend services.",
+            "Applying software engineering skills to solve real latency problems.",
+        ]
+    )
+    prose_sections = split_into_sections(prose_raw)
+    assert [s.canonical_name for s in prose_sections] == ["summary"]
+
+
+@pytest.mark.asyncio
+async def test_embedded_projects_inside_experience_are_segmented_with_project_chunks() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Intern, Nimbus Labs",
+            "May 2026 – Jul 2026",
+            "- Developed REST endpoints and automated test suites.",
+            "",
+            "PharmaGuard — AI Medication Safety Platform",
+            "Focus: Drug interaction triage and clinical summarization",
+            "Tech Stack: Python, FastAPI, PostgreSQL",
+            "GitHub: https://github.com/example/pharmaguard",
+            "- Built deterministic interaction checks.",
+            "- Implemented PDF summary generation.",
+            "",
+            "Resume Analyzer",
+            "Tech Stack: React, TypeScript",
+            "- Built real-time parser diagnostics view.",
+        ]
+    )
+    sections = split_into_sections(raw)
+    exp_sections = [s for s in sections if s.canonical_name in {"experience", "internships"}]
+    proj_sections = [s for s in sections if s.canonical_name == "projects"]
+    assert len(exp_sections) == 1
+    assert len(proj_sections) == 1
+    assert "PharmaGuard" not in exp_sections[0].content
+    assert "Resume Analyzer" not in exp_sections[0].content
+
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert parsed.experience == []
+    assert len(parsed.internship_experience) == 1
+    assert parsed.internship_experience[0].company == "Nimbus Labs"
+    assert [p.name for p in parsed.projects] == [
+        "PharmaGuard — AI Medication Safety Platform",
+        "Resume Analyzer",
+    ]
+    assert "Drug interaction triage" in (parsed.projects[0].description or "")
+
+    chunks = chunk_resume_sections(sections, resume_id=uuid4(), resume_version=1)
+    proj_chunks = [c for c in chunks if c.section_name == "projects"]
+    assert len(proj_chunks) == 2
+    assert proj_chunks[0].chunk_metadata["project_title"] == (
+        "PharmaGuard — AI Medication Safety Platform"
+    )
+    assert proj_chunks[0].chunk_metadata["project_index"] == 0
+    assert proj_chunks[1].chunk_metadata["project_title"] == "Resume Analyzer"
+    assert proj_chunks[1].chunk_metadata["project_index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_comma_and_at_separated_role_company_headers() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Intern, Nimbus Labs",
+            "May 2026 – Jul 2026",
+            "Developed API services and automated tests.",
+            "",
+            "Software Engineer at Apex Systems",
+            "Jan 2025 – Present",
+            "- Designed resilient background workers.",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert len(parsed.internship_experience) == 1
+    intern = parsed.internship_experience[0]
+    assert intern.role == "Backend Intern"
+    assert intern.company == "Nimbus Labs"
+    assert intern.location is None
+    assert intern.start_date == "May 2026"
+    assert intern.end_date == "Jul 2026"
+
+    assert len(parsed.experience) == 1
+    emp = parsed.experience[0]
+    assert emp.role == "Software Engineer"
+    assert emp.company == "Apex Systems"
+    assert emp.location is None
+    assert emp.start_date == "Jan 2025"
+    assert emp.end_date == "Present"
+
+
+@pytest.mark.asyncio
+async def test_bachelor_of_technology_comma_field_and_combined_college_university() -> None:
+    raw = "\n".join(
+        [
+            "EDUCATION",
+            "Bachelor of Technology, Computer Science and Engineering",
+            "Expected 2027",
+            "North Valley Engineering College, State Technical University",
+            "CGPA: 8.8 / 10",
+            "",
+            "Bachelor of Engineering in Mechanical Engineering",
+            "Apex Institute of Engineering",
+            "Metropolitan University",
+            "2023",
+            "",
+            "M.Tech in Computer Science",
+            "Central Tech Institute | 2025",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert len(parsed.education) == 3
+
+    edu0 = parsed.education[0]
+    assert edu0.degree == "Bachelor of Technology"
+    assert edu0.field_of_study == "Computer Science and Engineering"
+    assert edu0.institution == "North Valley Engineering College"
+    assert edu0.university == "State Technical University"
+    assert edu0.graduation_year == 2027
+    assert edu0.cgpa == "8.8 / 10"
+
+    edu1 = parsed.education[1]
+    assert edu1.degree == "Bachelor of Engineering"
+    assert edu1.field_of_study == "Mechanical Engineering"
+    assert edu1.institution == "Apex Institute of Engineering"
+    assert edu1.university == "Metropolitan University"
+    assert edu1.graduation_year == 2023
+
+    edu2 = parsed.education[2]
+    assert edu2.degree == "M.Tech"
+    assert edu2.field_of_study == "Computer Science"
+    assert edu2.institution == "Central Tech Institute"
+    assert edu2.graduation_year == 2025
+
+
+@pytest.mark.asyncio
+async def test_combined_inline_labels_multi_certs_leadership_and_achievements() -> None:
+    raw = "\n".join(
+        [
+            "LEADERSHIP, CERTIFICATIONS & ACHIEVEMENTS",
+            "Leadership: Training and Placement Coordinator, North Valley College",
+            (
+                "Certifications & Awards: Cloud Computing Certificate | Power BI Certification | "
+                "Oracle AI Foundations"
+            ),
+            "Rank 1 Winner, Campus Innovation Quiz",
+            "Student Ambassador, Technology Community",
+            "Machine Learning Specialization | Coursera | 2024",
+            "AWS Certified Developer (DVA-C02) (2025)",
+            "Regular participant in open civic workshops",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert len(parsed.leadership) == 2
+    assert parsed.leadership[0].role == "Training and Placement Coordinator"
+    assert parsed.leadership[0].organization == "North Valley College"
+    assert parsed.leadership[1].role == "Student Ambassador"
+    assert parsed.leadership[1].organization == "Technology Community"
+
+    assert len(parsed.certifications) == 5
+    cert_names = [c.name for c in parsed.certifications]
+    assert cert_names[:3] == [
+        "Cloud Computing Certificate",
+        "Power BI Certification",
+        "Oracle AI Foundations",
+    ]
+    assert parsed.certifications[3].name == "Machine Learning Specialization"
+    assert parsed.certifications[3].issuer == "Coursera"
+    assert parsed.certifications[3].year == "2024"
+    assert "DVA-C02" in parsed.certifications[4].name
+    assert parsed.certifications[4].issuer is None
+    assert parsed.certifications[4].year == "2025"
+
+    assert len(parsed.achievements) == 1
+    assert "Rank 1 Winner" in parsed.achievements[0].title
+
+    chunks = chunk_resume_sections(sections, resume_id=uuid4(), resume_version=1)
+    chunk_by_sec = {c.section_name: c.content for c in chunks}
+    assert "certifications" in chunk_by_sec
+    assert "leadership" in chunk_by_sec
+    assert "achievements" in chunk_by_sec
+    assert "general" in chunk_by_sec
+    assert "Student Ambassador" not in chunk_by_sec["certifications"]
+    assert "Training and Placement Coordinator" not in chunk_by_sec["certifications"]
+    assert "open civic workshops" in chunk_by_sec["general"]
+
+
+@pytest.mark.asyncio
+async def test_header_location_extracted_without_fabricating_social_urls() -> None:
+    raw = "\n".join(
+        [
+            "Kiran Mehta",
+            "Katihar, Bihar, India | kiran.mehta@example.com | +91-9876543210 | LinkedIn | GitHub",
+            "SUMMARY",
+            "Software engineer focused on Python backend systems.",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert parsed.candidate_name == "Kiran Mehta"
+    assert parsed.contact_details.location == "Katihar, Bihar, India"
+    assert parsed.contact_details.email == "kiran.mehta@example.com"
+    assert parsed.contact_details.linkedin is None
+    assert parsed.contact_details.github is None
+    assert parsed.contact_details.portfolio is None
+
+
+@pytest.mark.asyncio
+async def test_profile_sync_preserves_manual_data_and_deduplicates_multiple_uploads(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _register_and_auth_headers(client, "safe-sync@example.com")
+
+    # Curate location, portfolio link, education, projects, and certs manually first.
+    put_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "location": "Bengaluru, India",
+            "remote_preference": "remote",
+            "contact_details": {
+                "email": "safe-sync@example.com",
+                "location": "Bengaluru, India",
+                "portfolio": "https://example.dev/portfolio",
+            },
+            "education": [
+                {
+                    "institution": "Curated Institute of Technology",
+                    "degree": "B.Tech",
+                    "field_of_study": "Computer Science",
+                    "graduation_year": 2026,
+                }
+            ],
+            "certifications": [{"name": "Curated Security Certificate", "year": "2024"}],
+        },
+    )
+    assert put_resp.status_code == 200
+
+    # Upload resume #1 lacking location, education, and certifications.
+    minimal_pdf = _build_pdf_from_lines(
+        [
+            "Kiran Mehta",
+            "kiran.minimal@example.com",
+            "0-TO-1 PRODUCT & SYSTEMS PROJECTS",
+            "PulseGrid | Python, FastAPI",
+            "- Built distributed health checks.",
+            "LEADERSHIP",
+            "- Student Ambassador, Open Tech Forum",
+        ]
+    )
+    upload_1 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("minimal_v1.pdf", minimal_pdf, "application/pdf")},
+    )
+    assert upload_1.status_code == 201
+    v1_data = upload_1.json()
+    assert len(v1_data["parsed_data"]["leadership"]) == 1
+
+    profile_after_1 = (await client.get("/api/v1/profile", headers=headers)).json()
+    # Manually curated location, portfolio, education, and certifications must not be erased.
+    assert profile_after_1["location"] == "Bengaluru, India"
+    assert profile_after_1["remote_preference"] == "remote"
+    assert profile_after_1["contact_details"]["portfolio"] == "https://example.dev/portfolio"
+    assert profile_after_1["education"][0]["institution"] == "Curated Institute of Technology"
+    assert profile_after_1["certifications"][0]["name"] == "Curated Security Certificate"
+    assert len(profile_after_1["projects"]) == 1
+    assert profile_after_1["projects"][0]["name"] == "PulseGrid"
+
+    # Re-upload the same resume (plus a DOCX upload with the same project) -> no duplicates.
+    doc = docx.Document()
+    doc.add_paragraph("Kiran Mehta")
+    doc.add_paragraph("kiran.minimal@example.com")
+    doc.add_heading("PRODUCT & TECHNICAL PROJECTS", level=2)
+    doc.add_paragraph("PulseGrid | Python, FastAPI")
+    doc.add_paragraph("- Built distributed health checks.")
+    doc.add_heading("PRODUCT & TECHNICAL SKILLS", level=2)
+    doc.add_paragraph("Python, FastAPI, PostgreSQL")
+    docx_buf = BytesIO()
+    doc.save(docx_buf)
+
+    upload_2 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "minimal_v2.docx",
+                docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload_2.status_code == 201
+    v2_id = UUID(upload_2.json()["id"])
+
+    profile_after_2 = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(profile_after_2["projects"]) == 1
+    assert len(profile_after_2["education"]) == 1
+    assert len(profile_after_2["certifications"]) == 1
+    assert profile_after_2["programming_languages"].count("Python") == 1
+
+    persisted_v2 = await db_session.scalar(select(Resume).where(Resume.id == v2_id))
+    assert persisted_v2 is not None
+    assert "PulseGrid" in (persisted_v2.raw_text or "")
+
+
+@pytest.mark.asyncio
+async def test_docx_and_pdf_v2_formats_end_to_end(client: AsyncClient) -> None:
+    headers = await _register_and_auth_headers(client, "v2-formats@example.com")
+
+    doc = docx.Document()
+    doc.add_paragraph("Ananya Kulkarni")
+    doc.add_paragraph("Katihar, Bihar, India | ananya@example.com | LinkedIn | GitHub")
+    doc.add_heading("EDUCATION", level=2)
+    doc.add_paragraph("Bachelor of Technology, Computer Science and Engineering")
+    doc.add_paragraph("Expected 2027")
+    doc.add_paragraph("North Valley Engineering College, State Technical University")
+    doc.add_paragraph("CGPA: 8.8 / 10")
+    doc.add_heading("EXPERIENCE", level=2)
+    doc.add_paragraph("Backend Intern, Nimbus Labs")
+    doc.add_paragraph("May 2026 – Jul 2026")
+    doc.add_paragraph("Developed API services and automated tests.")
+    doc.add_paragraph("PharmaGuard — Clinical QA Assistant")
+    doc.add_paragraph("Focus: Safe drug lookup workflows")
+    doc.add_paragraph("Tech Stack: Python, FastAPI, PostgreSQL")
+    doc.add_heading("LEADERSHIP, CERTIFICATIONS & ACHIEVEMENTS", level=2)
+    doc.add_paragraph("Leadership: Training and Placement Coordinator, North Valley College")
+    doc.add_paragraph(
+        "Certifications & Awards: Cloud Computing Certificate | Power BI Certification"
+    )
+    doc.add_paragraph("Rank 1 Winner, Campus Innovation Quiz")
+    doc.add_paragraph("Student Ambassador, Technology Community")
+    docx_buf = BytesIO()
+    doc.save(docx_buf)
+
+    upload_resp = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "ananya_v2.docx",
+                docx_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert upload_resp.status_code == 201
+    data = upload_resp.json()
+    parsed = data["parsed_data"]
+
+    assert parsed["contact_details"]["location"] == "Katihar, Bihar, India"
+    assert parsed["contact_details"]["linkedin"] is None
+    assert parsed["contact_details"]["github"] is None
+    assert parsed["education"][0]["degree"] == "Bachelor of Technology"
+    assert parsed["education"][0]["university"] == "State Technical University"
+    assert len(parsed["internship_experience"]) == 1
+    assert parsed["internship_experience"][0]["company"] == "Nimbus Labs"
+    assert len(parsed["projects"]) == 1
+    assert parsed["projects"][0]["name"] == "PharmaGuard — Clinical QA Assistant"
+    assert len(parsed["certifications"]) == 2
+    assert len(parsed["achievements"]) == 1
+    assert len(parsed["leadership"]) == 2
+
+    chunk_sections = {c["section_name"] for c in data["chunks"]}
+    assert {
+        "education",
+        "experience",
+        "projects",
+        "certifications",
+        "achievements",
+        "leadership",
+    }.issubset(chunk_sections)
+    proj_chunk = next(c for c in data["chunks"] if c["section_name"] == "projects")
+    assert proj_chunk["chunk_metadata"]["project_title"] == "PharmaGuard — Clinical QA Assistant"
+    assert proj_chunk["chunk_metadata"]["project_index"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role_header", "company_line"),
+    [
+        ("Co-Founder & CTO", "Acme Innovations"),
+        ("Member of Technical Staff", "Nimbus Cloud Corp"),
+        ("Teaching Assistant", "Department of Computer Science"),
+        ("Research Fellow", "Applied AI Lab"),
+        ("Product Designer", "Craft Studio Systems"),
+    ],
+)
+async def test_non_standard_employment_titles_with_tech_stack_remain_employment(
+    role_header: str,
+    company_line: str,
+) -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            role_header,
+            company_line,
+            "May 2024 – Present",
+            "Tech Stack: Python, FastAPI, PostgreSQL",
+            "- Led product architecture and engineering delivery.",
+        ]
+    )
+    sections = split_into_sections(raw)
+    assert [s.canonical_name for s in sections] == ["experience"]
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert parsed.projects == []
+    assert len(parsed.experience) == 1
+    assert parsed.experience[0].company == company_line
+    assert parsed.experience[0].role == role_header
+
+
+@pytest.mark.asyncio
+async def test_lead_management_crm_and_adjacent_projects_carved_without_blanks() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Data Analyst Intern",
+            "Nimbus Labs",
+            "May 2025 – July 2025",
+            "Built internal reporting dashboards.",
+            "Lead Management CRM",
+            "Focus: Sales workflow automation",
+            "Tech Stack: Python, React, PostgreSQL",
+            "- Built lead tracking and reporting features.",
+            "Resume Analyzer",
+            "Tech Stack: TypeScript, FastAPI",
+            "- Built automated section parser.",
+        ]
+    )
+    sections = split_into_sections(raw)
+    proj_sections = [s for s in sections if s.canonical_name == "projects"]
+    assert len(proj_sections) == 1
+
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+    assert parsed.experience == []
+    assert len(parsed.internship_experience) == 1
+    assert parsed.internship_experience[0].company == "Nimbus Labs"
+    assert [p.name for p in parsed.projects] == ["Lead Management CRM", "Resume Analyzer"]
+    assert "Sales workflow automation" in (parsed.projects[0].description or "")
+
+
+@pytest.mark.asyncio
+async def test_reupload_reconciles_stale_extractions_normalizes_dates_and_keeps_manual(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    from app.models.candidate_profile import CandidateProfile
+
+    headers = await _register_and_auth_headers(client, "reconcile-v2@example.com")
+
+    # Save a manual profile with an internship lacking start_date plus manual education.
+    put_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "education": [
+                {
+                    "institution": "Manual Academy",
+                    "degree": "Diploma",
+                    "field_of_study": "Systems",
+                    "graduation_year": 2022,
+                }
+            ],
+            "internship_experience": [
+                {
+                    "company": "Nimbus Labs",
+                    "role": "Backend Intern",
+                    "start_date": None,
+                    "is_internship": True,
+                    "employment_type": "internship",
+                    "bullets": ["Curated manual bullet"],
+                }
+            ],
+        },
+    )
+    assert put_resp.status_code == 200
+
+    # Simulate stale, mis-extracted resume-provenance entries left behind by an older parser.
+    profile_row = await db_session.scalar(select(CandidateProfile))
+    assert profile_row is not None
+    profile_row.education = [
+        *profile_row.education,
+        {
+            "institution": "Expected 2027",
+            "degree": "Bachelor",
+            "field_of_study": "Technology",
+            "evidence_text": "Bachelor of Technology, CSE\nExpected 2027",
+            "source_section": "EDUCATION",
+            "sync_source": "resume",
+        },
+    ]
+    profile_row.experience = [
+        {
+            "company": "PharmaGuard — Clinical QA",
+            "role": None,
+            "is_internship": False,
+            "evidence_text": "PharmaGuard — Clinical QA",
+            "source_section": "EXPERIENCE",
+            "sync_source": "resume",
+        }
+    ]
+    profile_row.certifications = [
+        {
+            "name": "Leadership: Mangled Old Cert String",
+            "evidence_text": "Leadership: ...",
+            "source_section": "EDUCATION",
+        }
+    ]
+    await db_session.commit()
+
+    # Upload corrected PDF resume (with May 2026 start_date for Nimbus Labs and clean sections).
+    corrected_pdf = _build_pdf_from_lines(
+        [
+            "Kiran Mehta",
+            "Katihar, Bihar, India | kiran.reconcile@example.com",
+            "EDUCATION",
+            "Bachelor of Technology, Computer Science and Engineering",
+            "North Valley Engineering College, State Technical University",
+            "Expected 2027 | CGPA: 8.8 / 10",
+            "EXPERIENCE",
+            "Backend Intern, Nimbus Labs",
+            "May 2026 – July 2026",
+            "- Developed REST APIs.",
+            "PharmaGuard — Clinical QA",
+            "Focus: Medication interaction triage",
+            "Tech Stack: Python, FastAPI",
+            "- Built triage workflows.",
+            "CERTIFICATIONS",
+            "SQL Basics | Docker Essentials | Kubernetes Intro",
+        ]
+    )
+    up1 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("corrected_v1.pdf", corrected_pdf, "application/pdf")},
+    )
+    assert up1.status_code == 201
+    r1 = up1.json()
+
+    # Upload a second PDF using YYYY-MM start date to confirm date normalization + no dupes.
+    corrected_pdf_v2 = _build_pdf_from_lines(
+        [
+            "Kiran Mehta",
+            "kiran.reconcile@example.com",
+            "EDUCATION",
+            "Bachelor of Technology, Computer Science and Engineering",
+            "North Valley Engineering College, State Technical University",
+            "Expected 2027 | CGPA: 8.8 / 10",
+            "INTERNSHIPS",
+            "Backend Intern | Nimbus Labs | 2026-05 – 2026-07",
+            "- Developed REST APIs.",
+            "PROJECTS",
+            "PharmaGuard — Clinical QA",
+            "Tech Stack: Python, FastAPI",
+            "- Built triage workflows.",
+            "CERTIFICATIONS",
+            "SQL Basics | Docker Essentials | Kubernetes Intro",
+        ]
+    )
+    up2 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("corrected_v2.pdf", corrected_pdf_v2, "application/pdf")},
+    )
+    assert up2.status_code == 201
+    r2 = up2.json()
+
+    profile = (await client.get("/api/v1/profile", headers=headers)).json()
+    # Stale "Expected 2027" education, stale "PharmaGuard" experience, and mangled cert are gone.
+    edu_insts = [e["institution"] for e in profile["education"]]
+    assert "Expected 2027" not in edu_insts
+    assert "Manual Academy" in edu_insts
+    assert "North Valley Engineering College" in edu_insts
+    assert len(profile["education"]) == 2
+    assert profile["experience"] == []
+
+    # Nimbus Labs matched missing start_date -> May 2026 -> 2026-05 without creating duplicates.
+    assert len(profile["internship_experience"]) == 1
+    assert profile["internship_experience"][0]["company"] == "Nimbus Labs"
+    assert profile["internship_experience"][0]["start_date"] == "May 2026"
+    assert profile["internship_experience"][0]["bullets"] == ["Curated manual bullet"]
+
+    assert [c["name"] for c in profile["certifications"]] == [
+        "SQL Basics",
+        "Docker Essentials",
+        "Kubernetes Intro",
+    ]
+    assert len(profile["projects"]) == 1
+    assert r1["id"] != r2["id"]
+    # Each version retains its own independent parsed_data.
+    v1_detail = (await client.get(f"/api/v1/resumes/{r1['id']}", headers=headers)).json()
+    assert v1_detail["parsed_data"]["contact_details"]["location"] == "Katihar, Bihar, India"
+
+
+@pytest.mark.asyncio
+async def test_generic_pipe_and_semicolon_certs_plus_exam_code_with_year() -> None:
+    raw = "\n".join(
+        [
+            "CERTIFICATIONS",
+            "SQL Basics | Docker Essentials | Kubernetes Intro",
+            "Git Foundations; CI/CD Pipelines; Cloud Security",
+            "AWS Certified Developer (DVA-C02, 2025)",
+            "Machine Learning Specialization | Coursera | 2024",
+        ]
+    )
+    parsed = await ResumeIntelligenceAgent().extract(split_into_sections(raw), raw)
+    assert len(parsed.certifications) == 8
+    assert [c.name for c in parsed.certifications[:6]] == [
+        "SQL Basics",
+        "Docker Essentials",
+        "Kubernetes Intro",
+        "Git Foundations",
+        "CI/CD Pipelines",
+        "Cloud Security",
+    ]
+    assert parsed.certifications[6].name == "AWS Certified Developer (DVA-C02)"
+    assert parsed.certifications[6].year == "2025"
+    assert parsed.certifications[6].issuer is None
+    assert parsed.certifications[7].name == "Machine Learning Specialization"
+    assert parsed.certifications[7].issuer == "Coursera"
+    assert parsed.certifications[7].year == "2024"
+
+
+@pytest.mark.asyncio
+async def test_inline_leadership_label_retains_sub_bullets_without_leaking_to_general() -> None:
+    raw = "\n".join(
+        [
+            "LEADERSHIP, CERTIFICATIONS & ACHIEVEMENTS",
+            "Leadership: Training and Placement Coordinator, North Valley College",
+            "- Coordinated campus recruitment drives.",
+            "- Managed employer communication.",
+            "",
+            "Certifications & Awards: Cloud Computing Certificate | Power BI Certification",
+            "",
+            "Rank 1 Winner, Campus Innovation Quiz",
+        ]
+    )
+    sections = split_into_sections(raw)
+    assert all(s.canonical_name != "general" for s in sections)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert len(parsed.leadership) == 1
+    lead = parsed.leadership[0]
+    assert lead.role == "Training and Placement Coordinator"
+    assert lead.organization == "North Valley College"
+    assert lead.bullets == [
+        "Coordinated campus recruitment drives.",
+        "Managed employer communication.",
+    ]
+    assert [c.name for c in parsed.certifications] == [
+        "Cloud Computing Certificate",
+        "Power BI Certification",
+    ]
+    assert len(parsed.achievements) == 1
+    assert "Rank 1 Winner" in parsed.achievements[0].title
+
+
+def test_descriptive_combined_headings_and_prose_sentence_rejection() -> None:
+    skills_secs = split_into_sections("CORE ENGINEERING SKILLS & TOOLS\nPython, SQL")
+    assert skills_secs[0].canonical_name == "skills"
+    combined_secs = split_into_sections(
+        "\n".join(
+            [
+                "INTERNSHIP & SELECTED AI PROJECTS",
+                "• Backend Intern | Nimbus Labs | May 2025 – Jul 2025",
+                "• PharmaGuard | Tech Stack: Python, FastAPI",
+            ]
+        )
+    )
+    assert {s.canonical_name for s in combined_secs} == {"internships", "projects"}
+
+    # Ordinary prose lines (with and without trailing period) must remain inside summary.
+    prose_raw = "\n".join(
+        [
+            "SUMMARY",
+            "Delivered end-to-end cloud automation projects.",
+            "Completed several engineering projects",
+            "Supported product development for customers.",
+            "Contributed to backend services.",
+            "Built tools for internal engineering teams",
+        ]
+    )
+    assert [s.canonical_name for s in split_into_sections(prose_raw)] == ["summary"]
+
+
+@pytest.mark.asyncio
+async def test_consecutive_degree_first_education_without_blanks_and_balanced_parens() -> None:
+    raw = "\n".join(
+        [
+            "EDUCATION",
+            "Bachelor of Technology, Computer Science and Engineering",
+            "North Valley Engineering College, State Technical University",
+            "CGPA: 8.8 / 10",
+            "Class XII, Science",
+            "Central Public School",
+            "",
+            "B.Tech in Computer Science (AI & ML)",
+            "Horizon Tech University | 2026",
+        ]
+    )
+    parsed = await ResumeIntelligenceAgent().extract(split_into_sections(raw), raw)
+    assert len(parsed.education) == 3
+
+    assert parsed.education[0].degree == "Bachelor of Technology"
+    assert parsed.education[0].field_of_study == "Computer Science and Engineering"
+    assert parsed.education[0].institution == "North Valley Engineering College"
+    assert parsed.education[0].university == "State Technical University"
+    assert parsed.education[0].cgpa == "8.8 / 10"
+
+    assert parsed.education[1].degree == "Class XII"
+    assert parsed.education[1].field_of_study == "Science"
+    assert parsed.education[1].institution == "Central Public School"
+
+    assert parsed.education[2].degree == "B.Tech"
+    assert parsed.education[2].field_of_study == "Computer Science (AI & ML)"
+
+
+@pytest.mark.asyncio
+async def test_real_pdf_v2_layout_and_bounded_header_location(client: AsyncClient) -> None:
+    headers = await _register_and_auth_headers(client, "v2-pdf-layout@example.com")
+
+    # Resumes beginning directly with a section heading must not scan body text as location.
+    body_only = "\n".join(
+        [
+            "LEADERSHIP, CERTIFICATIONS & ACHIEVEMENTS",
+            "Rank 1 Winner, Campus Innovation Quiz",
+            "Katihar, Bihar, India",
+        ]
+    )
+    no_header_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(body_only), body_only
+    )
+    assert no_header_parsed.contact_details.location is None
+
+    pdf_bytes = _build_pdf_from_lines(
+        [
+            "Rohan Kulkarni",
+            "Katihar, Bihar, India | rohan.v2@example.com | +91-9988776655 | LinkedIn | GitHub",
+            "EDUCATION",
+            "Bachelor of Technology, Computer Science and Engineering",
+            "Expected 2027",
+            "North Valley Engineering College, State Technical University",
+            "CGPA: 8.8 / 10",
+            "CORE ENGINEERING SKILLS & TOOLS",
+            "Python, FastAPI, PostgreSQL, React, Docker",
+            "EXPERIENCE",
+            "Backend Intern, Nimbus Labs",
+            "May 2026 – Jul 2026",
+            "Developed API services and automated tests.",
+            "Lead Management CRM",
+            "Focus: Sales workflow automation",
+            "Tech Stack: Python, React, PostgreSQL",
+            "- Built lead tracking and reporting features.",
+            "LEADERSHIP, CERTIFICATIONS & ACHIEVEMENTS",
+            "Leadership: Training and Placement Coordinator, North Valley College",
+            "- Coordinated campus recruitment drives.",
+            (
+                "Certifications & Awards: SQL Basics | Docker Essentials | "
+                "AWS Certified Developer (DVA-C02, 2025)"
+            ),
+            "Rank 1 Winner, Campus Innovation Quiz",
+        ]
+    )
+
+    resp = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("rohan_v2.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp.status_code == 201
+    data = resp.json()
+    parsed = data["parsed_data"]
+
+    assert parsed["contact_details"]["location"] == "Katihar, Bihar, India"
+    assert parsed["contact_details"]["linkedin"] is None
+    assert parsed["contact_details"]["github"] is None
+    assert parsed["education"][0]["degree"] == "Bachelor of Technology"
+    assert parsed["education"][0]["university"] == "State Technical University"
+    assert len(parsed["internship_experience"]) == 1
+    assert parsed["internship_experience"][0]["company"] == "Nimbus Labs"
+    assert parsed["experience"] == []
+    assert [p["name"] for p in parsed["projects"]] == ["Lead Management CRM"]
+    assert len(parsed["certifications"]) == 3
+    assert parsed["certifications"][2]["name"] == "AWS Certified Developer (DVA-C02)"
+    assert parsed["certifications"][2]["year"] == "2025"
+    assert len(parsed["achievements"]) == 1
+    assert len(parsed["leadership"]) == 1
+    assert parsed["leadership"][0]["bullets"] == ["Coordinated campus recruitment drives."]
+
+    proj_chunks = [c for c in data["chunks"] if c["section_name"] == "projects"]
+    assert len(proj_chunks) == 1
+    assert proj_chunks[0]["chunk_metadata"]["project_title"] == "Lead Management CRM"
+    assert proj_chunks[0]["chunk_metadata"]["project_index"] == 0
+
+
+def test_v22_project_vs_employment_classification_and_consecutive_projects() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Co-Founder & CTO",
+            "Acme Innovations",
+            "May 2024 – Present",
+            "Tech Stack: Python, FastAPI, PostgreSQL",
+            "- Led platform engineering and system architecture.",
+            "",
+            "Product Designer",
+            "Focus: Design systems for mobile onboarding",
+            "Created accessible component libraries.",
+            "",
+            "Member of Technical Staff",
+            "Horizon Compute",
+            "Tech Stack: Go, Kubernetes",
+            "- Built distributed worker scheduling.",
+            "",
+            "Teaching Assistant",
+            "CS201 Algorithms | Jan 2025 – May 2025",
+            "- Conducted weekly recitation labs.",
+            "",
+            "Research Fellow",
+            "Applied AI Lab | Jun 2024 – Dec 2024",
+            "- Evaluated neural retrieval benchmarks.",
+            "",
+            "Data Analyst Intern",
+            "Nimbus Labs",
+            "May 2025 – Jul 2025",
+            "- Automated analytics reporting pipelines.",
+            "",
+            "Lead Management CRM",
+            "Jan 2025 – Mar 2025",
+            "Tech Stack: Python, React, PostgreSQL",
+            "- Built lead tracking and conversion workflows.",
+            "Data Analyst Copilot",
+            "Feb 2025 – Apr 2025",
+            "Tech Stack: Python, SQL, Streamlit",
+            "- Built natural-language SQL generation assistant.",
+            "Cloud Architect Simulator",
+            "Tech Stack: AWS, Terraform",
+            "- Simulated cost and failover topologies.",
+            "Team Lead Planner",
+            "Focus: Sprint capacity forecasting",
+            "- Built workload balancing heuristics.",
+        ]
+    )
+
+    sections = split_into_sections(raw)
+    exp_sections = [s for s in sections if s.canonical_name in {"experience", "internships"}]
+    proj_sections = [s for s in sections if s.canonical_name == "projects"]
+    assert exp_sections
+    assert proj_sections
+    exp_blob = "\n".join(s.content for s in exp_sections)
+    proj_blob = "\n".join(s.content for s in proj_sections)
+
+    for real_role in (
+        "Co-Founder & CTO",
+        "Product Designer",
+        "Member of Technical Staff",
+        "Teaching Assistant",
+        "Research Fellow",
+        "Data Analyst Intern",
+    ):
+        assert real_role in exp_blob
+        assert real_role not in proj_blob
+
+    for proj_name in (
+        "Lead Management CRM",
+        "Data Analyst Copilot",
+        "Cloud Architect Simulator",
+        "Team Lead Planner",
+    ):
+        assert proj_name in proj_blob
+        assert proj_name not in exp_blob
+
+    agent = ResumeIntelligenceAgent()
+    extracted = agent._heuristic_extract(sections, raw)
+
+    exp_roles = {e.role for e in extracted.experience}
+    assert {
+        "Co-Founder & CTO",
+        "Product Designer",
+        "Member of Technical Staff",
+        "Teaching Assistant",
+        "Research Fellow",
+    }.issubset(exp_roles)
+    assert [i.role for i in extracted.internship_experience] == ["Data Analyst Intern"]
+
+    proj_names = [p.name for p in extracted.projects]
+    assert proj_names == [
+        "Lead Management CRM",
+        "Data Analyst Copilot",
+        "Cloud Architect Simulator",
+        "Team Lead Planner",
+    ]
+    for non_emp in (
+        "Lead Management CRM",
+        "Data Analyst Copilot",
+        "Cloud Architect Simulator",
+        "Team Lead Planner",
+    ):
+        assert not any(
+            non_emp in (e.role or "") or non_emp in e.company for e in extracted.experience
+        )
+        assert not any(
+            non_emp in (e.role or "") or non_emp in e.company
+            for e in extracted.internship_experience
+        )
+
+    chunks = chunk_resume_sections(sections, resume_id=uuid4(), resume_version=1)
+    proj_chunks = [c for c in chunks if c.section_name == "projects"]
+    assert [c.chunk_metadata.get("project_title") for c in proj_chunks] == [
+        "Lead Management CRM",
+        "Data Analyst Copilot",
+        "Cloud Architect Simulator",
+        "Team Lead Planner",
+    ]
+    assert [c.chunk_metadata.get("project_index") for c in proj_chunks] == [0, 1, 2, 3]
+
+
+def test_v22_location_never_extracted_from_headingless_body_text() -> None:
+    headingless_raw = "\n".join(
+        [
+            "Rohan Verma",
+            "Built in Patna, Bihar, India",
+            "Worked on scalable distributed cloud pipelines for financial telemetry.",
+            "Designed microservices using Python and FastAPI.",
+        ]
+    )
+    sections = split_into_sections(headingless_raw)
+    agent = ResumeIntelligenceAgent()
+    extracted = agent._heuristic_extract(sections, headingless_raw)
+    assert extracted.contact_details.location is None
+
+    valid_header_raw = "\n".join(
+        [
+            "Priya Nair",
+            "Patna, Bihar, India | priya.nair@example.com | +91-9876543210",
+            "SUMMARY",
+            "Backend engineer building APIs.",
+        ]
+    )
+    valid_sections = split_into_sections(valid_header_raw)
+    valid_extracted = agent._heuristic_extract(valid_sections, valid_header_raw)
+    assert valid_extracted.contact_details.location == "Patna, Bihar, India"
+
+
+def test_v22_one_line_comma_employment_semicolon_certs_and_building_tools_non_heading() -> None:
+    raw = "\n".join(
+        [
+            "SUMMARY",
+            "Backend engineer focusing on reliability.",
+            "Building tools",
+            "- Built internal CLI helpers for release engineers.",
+            "",
+            "EXPERIENCE",
+            "Product Designer, Craft Studio Systems",
+            "Jan 2024 – Dec 2024",
+            "- Redesigned onboarding flows.",
+            "",
+            "Research Fellow, Applied AI Lab",
+            "Jun 2023 – Dec 2023",
+            "- Built evaluation harnesses.",
+            "",
+            "CERTIFICATIONS",
+            "Machine Learning Specialization; Coursera; 2024",
+            "Git Foundations; CI/CD Pipelines; Cloud Security",
+        ]
+    )
+    sections = split_into_sections(raw)
+    section_names = [s.canonical_name for s in sections]
+    assert "skills" not in section_names
+    assert not any((s.original_heading or "").lower() == "building tools" for s in sections)
+
+    agent = ResumeIntelligenceAgent()
+    extracted = agent._heuristic_extract(sections, raw)
+    pairs = {(e.role, e.company) for e in extracted.experience}
+    assert ("Product Designer", "Craft Studio Systems") in pairs
+    assert ("Research Fellow", "Applied AI Lab") in pairs
+
+    assert len(extracted.certifications) == 4
+    ml_cert = extracted.certifications[0]
+    assert ml_cert.name == "Machine Learning Specialization"
+    assert ml_cert.issuer == "Coursera"
+    assert ml_cert.year == "2024"
+    assert [c.name for c in extracted.certifications[1:]] == [
+        "Git Foundations",
+        "CI/CD Pipelines",
+        "Cloud Security",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v22_user_override_and_skill_reconciliation_end_to_end(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v22-override@example.com")
+
+    # Pre-seed an old unknown-origin skill and legacy partial-evidence education item on profile.
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v22-override@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one_or_none()
+    if profile_row is None:
+        resp_init = await client.get("/api/v1/profile", headers=headers)
+        assert resp_init.status_code == 200
+        profile_row = (
+            await db_session.execute(
+                select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+            )
+        ).scalar_one()
+    profile_row.programming_languages = ["Haskell"]
+    profile_row.skills = ["Haskell"]
+    profile_row.education = [
+        {
+            "institution": "Old Partial Evidence Institute",
+            "degree": "B.Sc",
+            "field_of_study": "Physics",
+            "graduation_year": 2022,
+            "evidence_text": "B.Sc in Physics, Old Partial Evidence Institute",
+            "source_section": "EDUCATION",
+        }
+    ]
+    await db_session.commit()
+
+    # Upload Resume A with 2 experiences and skills Python, C, Flask.
+    resume_a = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer, Acme Labs",
+        "Jan 2024 – Dec 2024",
+        "- Built payment APIs.",
+        "",
+        "Junior Developer, Beta Wrong Name",
+        "Jun 2023 – Dec 2023",
+        "- Maintained microservices.",
+        "",
+        "SKILLS",
+        "Languages: Python, C",
+        "Frameworks: Flask",
+        "",
+        "EDUCATION",
+        "Bachelor of Technology, Computer Science",
+        "North Valley College",
+        "Expected 2027",
+    ]:
+        resume_a.add_paragraph(ln)
+    buf_a = BytesIO()
+    resume_a.save(buf_a)
+
+    up_a = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "resume_a.docx",
+                buf_a.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_a.status_code == 201
+    resume_a_id = up_a.json()["id"]
+
+    prof_after_a = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(prof_after_a["experience"]) == 2
+    assert prof_after_a["experience"][0]["sync_source"] == "resume"
+    assert prof_after_a["experience"][1]["sync_source"] == "resume"
+    # Legacy partial-evidence education (no source_resume_id) is replaced by Resume A.
+    assert [e["institution"] for e in prof_after_a["education"]] == ["North Valley College"]
+
+    # User edits ONLY experience[0] and adds manual language Rust; leaves experience[1] untouched.
+    edited_exp = [dict(prof_after_a["experience"][0]), dict(prof_after_a["experience"][1])]
+    edited_exp[0]["role"] = "Senior Backend Engineer (User Verified)"
+    edited_exp[0]["company"] = "Acme Cloud Holdings"
+
+    put_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "experience": edited_exp,
+            "programming_languages": [*prof_after_a["programming_languages"], "Rust"],
+        },
+    )
+    assert put_resp.status_code == 200
+    after_edit = put_resp.json()
+    assert after_edit["experience"][0]["sync_source"] == "manual_override"
+    assert after_edit["experience"][0]["source_resume_id"] == resume_a_id
+    # Untouched second extracted item must remain "resume", NOT become "manual_override"!
+    assert after_edit["experience"][1]["sync_source"] == "resume"
+
+    # Upload corrected Resume B: updates role #2, drops C and Flask, adds Go and FastAPI.
+    resume_b = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer, Acme Labs",
+        "Jan 2024 – Dec 2024",
+        "- Built payment APIs.",
+        "",
+        "Junior Developer, Beta Systems Fixed",
+        "Jun 2023 – Dec 2023",
+        "- Maintained microservices.",
+        "",
+        "SKILLS",
+        "Languages: Python, Go",
+        "Frameworks: FastAPI",
+        "",
+        "EDUCATION",
+        "Bachelor of Technology, Computer Science",
+        "North Valley College",
+        "Expected 2027",
+    ]:
+        resume_b.add_paragraph(ln)
+    buf_b = BytesIO()
+    resume_b.save(buf_b)
+
+    up_b = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "resume_b.docx",
+                buf_b.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_b.status_code == 201
+    resume_b_data = up_b.json()
+
+    final_prof = (await client.get("/api/v1/profile", headers=headers)).json()
+    # User-edited record survived without duplicate!
+    exp_roles = [e["role"] for e in final_prof["experience"]]
+    exp_companies = [e["company"] for e in final_prof["experience"]]
+    assert len(final_prof["experience"]) == 2
+    assert "Senior Backend Engineer (User Verified)" in exp_roles
+    assert "Acme Cloud Holdings" in exp_companies
+    # Unrelated second record reconciled to corrected Beta Systems Fixed.
+    assert "Beta Systems Fixed" in exp_companies
+    assert "Beta Wrong Name" not in exp_companies
+
+    # Skill reconciliation: dropped resume skills removed; manual and unknown preserved.
+    langs = final_prof["programming_languages"]
+    assert "Python" in langs
+    assert "Go" in langs
+    assert "Rust" in langs
+    assert "Haskell" in langs
+    assert "C" not in langs
+    assert len([x for x in langs if x.lower() == "python"]) == 1
+
+    fws = final_prof["frameworks"]
+    assert "FastAPI" in fws
+    assert "Flask" not in fws
+
+    flat_skills = final_prof["skills"]
+    assert {"Python", "Go", "Rust", "Haskell", "FastAPI"}.issubset(set(flat_skills))
+    assert "C" not in flat_skills
+    assert "Flask" not in flat_skills
+
+    # Verify DOCX chunk canonical section_name and original_heading metadata.
+    assert any(
+        c["section_name"] == "experience"
+        and c["chunk_metadata"].get("original_heading") == "EXPERIENCE"
+        for c in resume_b_data["chunks"]
+    )
+    assert any(
+        c["section_name"] == "skills"
+        and c["chunk_metadata"].get("original_heading") == "SKILLS"
+        for c in resume_b_data["chunks"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_v22_pdf_preserves_canonical_section_and_original_heading_metadata(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v22-pdf-meta@example.com")
+
+    pdf_bytes = _build_pdf_from_lines(
+        [
+            "Samira Patel",
+            "Pune, Maharashtra, India | samira@example.com",
+            "PRODUCT & TECHNICAL SKILLS",
+            "Languages: Python, TypeScript | Frameworks: FastAPI, React",
+            "0-TO-1 PRODUCT & SYSTEMS PROJECTS",
+            "Cloud Architect Simulator",
+            "Tech Stack: AWS, Terraform",
+            "- Simulated cost and failover models.",
+        ]
+    )
+    resp = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("samira_meta.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert resp.status_code == 201
+    chunks = resp.json()["chunks"]
+    skills_chunks = [c for c in chunks if c["section_name"] == "skills"]
+    proj_chunks = [c for c in chunks if c["section_name"] == "projects"]
+    assert skills_chunks
+    assert skills_chunks[0]["chunk_metadata"]["original_heading"] == "PRODUCT & TECHNICAL SKILLS"
+    assert proj_chunks
+    assert (
+        proj_chunks[0]["chunk_metadata"]["original_heading"]
+        == "0-TO-1 PRODUCT & SYSTEMS PROJECTS"
+    )
+    assert proj_chunks[0]["chunk_metadata"]["project_title"] == "Cloud Architect Simulator"
+
+
+def test_v23_product_word_employment_titles_remain_employment_while_projects_carve() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Platform Engineer | Acme Cloud Corp | Jan 2024 – Dec 2024",
+            "Tech Stack: Kubernetes, Go, Terraform",
+            "- Engineered multi-region deployment infrastructure.",
+            "",
+            "CRM Analyst | Zenith Enterprise Solutions | Jun 2023 – Dec 2023",
+            "Tech Stack: SQL, Salesforce, Python",
+            "- Analyzed enterprise funnel conversion metrics.",
+            "",
+            "Dashboard Developer | PixelWorks Ltd. | Jan 2023 – May 2023",
+            "Tech Stack: React, TypeScript, D3",
+            "- Built executive telemetry interfaces.",
+            "",
+            "Platform Architect at Nova Systems",
+            "Feb 2022 – Dec 2022",
+            "Tech Stack: AWS, Kafka, Python",
+            "- Designed event-driven platform architecture.",
+            "",
+            "Lead Management CRM",
+            "Jan 2025 – Mar 2025",
+            "Tech Stack: Python, React, PostgreSQL",
+            "- Built lead scoring workflows.",
+            "Data Analyst Copilot",
+            "Feb 2025 – Apr 2025",
+            "Tech Stack: Python, SQL, Streamlit",
+            "- Built natural-language query generation assistant.",
+            "Cloud Architect Simulator",
+            "Mar 2025 – May 2025",
+            "Tech Stack: AWS, Terraform",
+            "- Simulated cost and resilience topologies.",
+            "Team Lead Planner",
+            "Apr 2025 – Jun 2025",
+            "Tech Stack: TypeScript, Node.js",
+            "- Built sprint allocation forecasting heuristics.",
+        ]
+    )
+
+    sections = split_into_sections(raw)
+    agent = ResumeIntelligenceAgent()
+    extracted = agent._heuristic_extract(sections, raw)
+
+    exp_pairs = {(e.role, e.company) for e in extracted.experience}
+    assert ("Platform Engineer", "Acme Cloud Corp") in exp_pairs
+    assert ("CRM Analyst", "Zenith Enterprise Solutions") in exp_pairs
+    assert ("Dashboard Developer", "PixelWorks Ltd.") in exp_pairs
+    assert ("Platform Architect", "Nova Systems") in exp_pairs
+    assert len(extracted.experience) == 4
+
+    assert [p.name for p in extracted.projects] == [
+        "Lead Management CRM",
+        "Data Analyst Copilot",
+        "Cloud Architect Simulator",
+        "Team Lead Planner",
+    ]
+
+
+def test_v23_location_extraction_strictly_header_and_contact_based() -> None:
+    agent = ResumeIntelligenceAgent()
+
+    # Negative case A: heading-less body prose
+    raw_a = "\n".join(
+        [
+            "Rohan Verma",
+            "Built in Patna, Bihar, India",
+            "Worked on backend microservices using Python and FastAPI.",
+        ]
+    )
+    ext_a = agent._heuristic_extract(split_into_sections(raw_a), raw_a)
+    assert ext_a.contact_details.location is None
+
+    # Negative case B: prose line before recognized heading
+    raw_b = "\n".join(
+        [
+            "Ashutosh Raj",
+            "Lives in Patna, Bihar, India",
+            "Backend engineer building APIs.",
+            "SKILLS",
+            "Python",
+        ]
+    )
+    ext_b = agent._heuristic_extract(split_into_sections(raw_b), raw_b)
+    assert ext_b.contact_details.location is None
+
+    # Negative case C: achievement/project action sentence before recognized heading
+    raw_c = "\n".join(
+        [
+            "Neha Kapoor",
+            "Developed an application in Bengaluru, India",
+            "EXPERIENCE",
+            "Software Engineer, CloudLabs",
+        ]
+    )
+    ext_c = agent._heuristic_extract(split_into_sections(raw_c), raw_c)
+    assert ext_c.contact_details.location is None
+
+    # Positive case 1: delimited contact strip
+    raw_pos1 = "\n".join(
+        [
+            "Priya Nair",
+            "Patna, Bihar, India | priya.dev@example.com | +91-9876500001",
+            "https://linkedin.com/in/priya-dev | https://github.com/priya-dev",
+            "SKILLS",
+            "Python",
+        ]
+    )
+    ext_pos1 = agent._heuristic_extract(split_into_sections(raw_pos1), raw_pos1)
+    assert ext_pos1.contact_details.location == "Patna, Bihar, India"
+    assert ext_pos1.contact_details.email == "priya.dev@example.com"
+    assert ext_pos1.contact_details.phone is not None
+
+    # Positive case 2: explicit Location: header line
+    raw_pos2 = "\n".join(
+        [
+            "Priya Nair",
+            "Location: Patna, Bihar, India",
+            "priya.dev@example.com",
+            "SKILLS",
+            "Python",
+        ]
+    )
+    ext_pos2 = agent._heuristic_extract(split_into_sections(raw_pos2), raw_pos2)
+    assert ext_pos2.contact_details.location == "Patna, Bihar, India"
+    assert ext_pos2.contact_details.email == "priya.dev@example.com"
+
+
+@pytest.mark.asyncio
+async def test_v23_durable_manual_override_survives_edited_fields_and_changed_evidence(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v23-durable-override@example.com")
+
+    # Seed unknown-provenance certification on profile before any resume uploads.
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(
+            select(User).where(User.email == "v23-durable-override@example.com")
+        )
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+    profile_row.certifications = [
+        {"name": "Legacy Unknown Cert", "issuer": "ClassicOrg", "year": "2020"}
+    ]
+    await db_session.commit()
+
+    # Upload Resume A with 2 experiences and 1 project.
+    doc_a = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer | Acme Labs | Jan 2024 – Dec 2024",
+        "- Built distributed APIs.",
+        "",
+        "Junior Developer | Beta Old Corp | Jun 2022 – Dec 2023",
+        "- Supported legacy endpoints.",
+        "",
+        "PROJECTS",
+        "Signal Tracker",
+        "Tech Stack: Python, Redis",
+        "- Built metrics collector.",
+    ]:
+        doc_a.add_paragraph(ln)
+    buf_a = BytesIO()
+    doc_a.save(buf_a)
+
+    up_a = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "res_a.docx",
+                buf_a.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_a.status_code == 201
+    res_a_id = up_a.json()["id"]
+
+    prof_a = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(prof_a["experience"]) == 2
+    assert prof_a["experience"][0]["origin_key"]
+
+    # Edit BOTH role and company on experience[0] + edit project[0] name + add genuine manual item.
+    exp_list = [dict(prof_a["experience"][0]), dict(prof_a["experience"][1])]
+    exp_list[0]["role"] = "Staff Platform Lead"
+    exp_list[0]["company"] = "Nimbus Sovereign Holdings"
+    exp_list.append(
+        {
+            "company": "Manual Advisory Co",
+            "role": "Technical Advisor",
+            "start_date": "2021-01",
+            "end_date": "2021-12",
+            "location": "Remote",
+            "is_internship": False,
+            "bullets": ["Advised early architecture"],
+        }
+    )
+    proj_list = [dict(prof_a["projects"][0])]
+    proj_list[0]["name"] = "Signal Telemetry Suite (Edited)"
+
+    edit_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={"experience": exp_list, "projects": proj_list},
+    )
+    assert edit_resp.status_code == 200
+    prof_edited = edit_resp.json()
+    assert prof_edited["experience"][0]["sync_source"] == "manual_override"
+    assert prof_edited["experience"][0]["source_resume_id"] == res_a_id
+    assert prof_edited["experience"][0]["source_resume_version"] == 1
+    assert prof_edited["experience"][1]["sync_source"] == "resume"
+    assert prof_edited["experience"][2]["sync_source"] == "manual"
+    assert prof_edited["projects"][0]["sync_source"] == "manual_override"
+
+    # Upload Resume B with changed evidence text, legal suffix, date format, and updated Beta corp.
+    doc_b = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer, Acme Labs, Inc.",
+        "2024-01 – 2024-12",
+        "- Rewrote payment gateway services and automated CI checks.",
+        "",
+        "Junior Developer | Beta Fixed Systems | Jun 2022 – Dec 2023",
+        "- Migrated services cleanly.",
+        "",
+        "PROJECTS",
+        "Signal Tracker",
+        "Tech Stack: Python, Redis, Grafana",
+        "- Added alerting and SLA dashboards.",
+    ]:
+        doc_b.add_paragraph(ln)
+    buf_b = BytesIO()
+    doc_b.save(buf_b)
+
+    for attempt in range(2):
+        up_b = await client.post(
+            "/api/v1/resumes/upload",
+            headers=headers,
+            files={
+                "file": (
+                    f"res_b_{attempt}.docx",
+                    buf_b.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert up_b.status_code == 201
+
+    final_prof = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(final_prof["experience"]) == 3
+    overrides = [e for e in final_prof["experience"] if e.get("sync_source") == "manual_override"]
+    assert len(overrides) == 1
+    assert overrides[0]["role"] == "Staff Platform Lead"
+    assert overrides[0]["company"] == "Nimbus Sovereign Holdings"
+    assert overrides[0]["source_resume_id"] == res_a_id
+    assert overrides[0]["source_resume_version"] == 1
+
+    # Untouched entry updated from Beta Old Corp -> Beta Fixed Systems without duplication.
+    resume_exps = [e for e in final_prof["experience"] if e.get("sync_source") == "resume"]
+    assert len(resume_exps) == 1
+    assert resume_exps[0]["company"] == "Beta Fixed Systems"
+
+    # Manual record survived untouched.
+    manuals = [e for e in final_prof["experience"] if e.get("sync_source") == "manual"]
+    assert [m["company"] for m in manuals] == ["Manual Advisory Co"]
+
+    # Project override survived without duplicate.
+    assert len(final_prof["projects"]) == 1
+    assert final_prof["projects"][0]["name"] == "Signal Telemetry Suite (Edited)"
+    assert final_prof["projects"][0]["sync_source"] == "manual_override"
+
+    # Unknown-origin certification remained protected.
+    assert [c["name"] for c in final_prof["certifications"]] == ["Legacy Unknown Cert"]
+
+
+@pytest.mark.asyncio
+async def test_v23_durable_user_confirmed_and_manual_skill_provenance(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v23-skill-prov@example.com")
+
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v23-skill-prov@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+    profile_row.programming_languages = ["Haskell"]
+    profile_row.skills = ["Haskell"]
+    await db_session.commit()
+
+    # Upload Resume A extracting Python, Java, and Flask.
+    doc_a = docx.Document()
+    for ln in [
+        "SKILLS",
+        "Languages: Python, Java",
+        "Frameworks: Flask",
+    ]:
+        doc_a.add_paragraph(ln)
+    buf_a = BytesIO()
+    doc_a.save(buf_a)
+
+    up_a = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "skills_a.docx",
+                buf_a.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_a.status_code == 201
+
+    prof_a = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert "_skill_provenance" not in prof_a["links"]
+    assert prof_a["skill_provenance"]["programming_languages"]["python"] == "resume"
+    assert prof_a["skill_provenance"]["programming_languages"]["java"] == "resume"
+
+    # Saving unchanged profile must NOT convert extracted skills to manual/user_confirmed.
+    unchanged_save = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "headline": "Backend Developer",
+            "programming_languages": prof_a["programming_languages"],
+            "frameworks": prof_a["frameworks"],
+        },
+    )
+    assert unchanged_save.status_code == 200
+    prof_unchanged = unchanged_save.json()
+    assert prof_unchanged["skill_provenance"]["programming_languages"]["python"] == "resume"
+    assert prof_unchanged["skill_provenance"]["programming_languages"]["java"] == "resume"
+    assert "haskell" not in prof_unchanged["skill_provenance"]["programming_languages"]
+
+    # Confirm Python explicitly and manually add Rust; leave Java and Flask resume-derived.
+    edit_skills = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "programming_languages": [*prof_unchanged["programming_languages"], "Rust"],
+            "confirmed_skills": ["Python"],
+        },
+    )
+    assert edit_skills.status_code == 200
+    prof_confirmed = edit_skills.json()
+    assert prof_confirmed["skill_provenance"]["programming_languages"]["python"] == "user_confirmed"
+    assert prof_confirmed["skill_provenance"]["programming_languages"]["rust"] == "manual"
+    assert prof_confirmed["skill_provenance"]["programming_languages"]["java"] == "resume"
+
+    # Upload Resume B omitting Python, Java, and Flask, and introducing Go + FastAPI.
+    doc_b = docx.Document()
+    for ln in [
+        "SKILLS",
+        "Languages: Go",
+        "Frameworks: FastAPI",
+    ]:
+        doc_b.add_paragraph(ln)
+    buf_b = BytesIO()
+    doc_b.save(buf_b)
+
+    up_b = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "skills_b.docx",
+                buf_b.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_b.status_code == 201
+
+    prof_b = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert set(prof_b["programming_languages"]) == {"Haskell", "Python", "Rust", "Go"}
+    assert "Java" not in prof_b["programming_languages"]
+    assert prof_b["frameworks"] == ["FastAPI"]
+    assert "Flask" not in prof_b["frameworks"]
+    assert prof_b["skill_provenance"]["programming_languages"]["python"] == "user_confirmed"
+    assert prof_b["skill_provenance"]["programming_languages"]["rust"] == "manual"
+
+    # Re-upload Resume C with Python + Go: zero duplicates across all skill arrays.
+    doc_c = docx.Document()
+    for ln in [
+        "SKILLS",
+        "Languages: Python, Go",
+        "Frameworks: FastAPI",
+    ]:
+        doc_c.add_paragraph(ln)
+    buf_c = BytesIO()
+    doc_c.save(buf_c)
+
+    for idx in range(2):
+        up_c = await client.post(
+            "/api/v1/resumes/upload",
+            headers=headers,
+            files={
+                "file": (
+                    f"skills_c_{idx}.docx",
+                    buf_c.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert up_c.status_code == 201
+
+    prof_c = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len([s for s in prof_c["programming_languages"] if s.lower() == "python"]) == 1
+    assert len([s for s in prof_c["skills"] if s.lower() == "python"]) == 1
+    assert prof_c["skill_provenance"]["programming_languages"]["python"] == "user_confirmed"
+    assert "_skill_provenance" not in prof_c["links"]
+
+
+@pytest.mark.asyncio
+async def test_v24_unknown_provenance_and_legacy_policy_protection(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v24-unknown-legacy@example.com")
+
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v24-unknown-legacy@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+
+    # Seed Case A (legacy experience, no provenance), Case B (legacy education, no provenance),
+    # Case C (partial legacy metadata alongside unknown user-maintained record), Case D
+    # (explicit sync_source="resume"), and Case E (explicit sync_source="manual_override").
+    profile_row.experience = [
+        {
+            "company": "Acme Labs",
+            "role": "Backend Engineer",
+            "start_date": "2024-01",
+            "end_date": "2024-12",
+            "description": "User-maintained payment core description",
+            "bullets": ["Built payment services", "Reduced checkout latency by 30%"],
+        },
+        {
+            "company": "Old Extracted Corp",
+            "role": "Junior Developer",
+            "start_date": "2022-01",
+            "end_date": "2022-12",
+            "evidence_text": "Junior Developer | Old Extracted Corp | Jan 2022 – Dec 2022",
+            "source_section": "EXPERIENCE",
+        },
+        {
+            "company": "Explicit Old Co",
+            "role": "Platform Intern",
+            "start_date": "2021-06",
+            "end_date": "2021-08",
+            "bullets": ["Old extracted bullet"],
+            "source_resume_id": "res-old-1",
+            "source_resume_version": 1,
+            "evidence_text": "Platform Intern | Explicit Old Co",
+            "source_section": "EXPERIENCE",
+            "sync_source": "resume",
+        },
+        {
+            "company": "Custom Override Co",
+            "role": "Staff Architect",
+            "start_date": "2023-01",
+            "end_date": "2023-12",
+            "bullets": ["User override bullet"],
+            "origin_key": "exp|override orig co|solutions architect|2023-01",
+            "source_resume_id": "res-old-1",
+            "source_resume_version": 1,
+            "evidence_text": "Solutions Architect | Override Orig Co | Jan 2023 – Dec 2023",
+            "source_section": "EXPERIENCE",
+            "sync_source": "manual_override",
+        },
+    ]
+    profile_row.education = [
+        {
+            "institution": "North Valley College",
+            "degree": "Bachelor of Technology",
+            "field_of_study": "Computer Science",
+            "graduation_year": 2025,
+            "cgpa": "9.1/10",
+            "university": "Legacy University Name",
+        }
+    ]
+    profile_row.projects = [
+        {
+            "name": "Legacy Ledger",
+            "description": "User-maintained project description",
+            "bullets": ["Implemented double-entry ledger"],
+            "technologies": ["Python", "SQLite"],
+            "link": "https://example.com/legacy-ledger",
+        }
+    ]
+    await db_session.commit()
+
+    # Upload a new resume matching Case A, Case B, Case E, plus project Legacy Ledger,
+    # replacing Case C partial-metadata & Case D explicit resume items cleanly.
+    doc = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer | Acme Labs | Jan 2024 – Dec 2024",
+        "- Incoming resume bullet that must NOT replace unknown bullets",
+        "",
+        "Solutions Architect | Override Orig Co | Jan 2023 – Dec 2023",
+        "- Incoming override bullet",
+        "",
+        "Systems Engineer | New Verified Systems | Feb 2025 – Present",
+        "- Built distributed workers.",
+        "",
+        "EDUCATION",
+        "Bachelor of Technology, Computer Science",
+        "North Valley College",
+        "2025",
+        "",
+        "PROJECTS",
+        "Legacy Ledger",
+        "Tech Stack: Python",
+        "- Incoming overwritten project bullet",
+    ]:
+        doc.add_paragraph(ln)
+    buf = BytesIO()
+    doc.save(buf)
+
+    for idx in range(2):
+        up = await client.post(
+            "/api/v1/resumes/upload",
+            headers=headers,
+            files={
+                "file": (
+                    f"reconcile_{idx}.docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert up.status_code == 201
+
+    prof = (await client.get("/api/v1/profile", headers=headers)).json()
+
+    # Case A: unknown-provenance experience kept bullets, description, and unknown origin.
+    acme = [e for e in prof["experience"] if e["company"] == "Acme Labs"]
+    assert len(acme) == 1
+    assert acme[0]["bullets"] == ["Built payment services", "Reduced checkout latency by 30%"]
+    assert acme[0]["description"] == "User-maintained payment core description"
+    assert acme[0]["sync_source"] is None
+    assert acme[0]["source_resume_id"] is None
+
+    # Case C & Case D: partial legacy metadata & explicit sync_source="resume" were superseded.
+    companies = [e["company"] for e in prof["experience"]]
+    assert "Old Extracted Corp" not in companies
+    assert "Explicit Old Co" not in companies
+    assert "New Verified Systems" in companies
+
+    # Case E: manual_override survived intact.
+    overridden = [e for e in prof["experience"] if e.get("sync_source") == "manual_override"]
+    assert len(overridden) == 1
+    assert overridden[0]["company"] == "Custom Override Co"
+    assert overridden[0]["bullets"] == ["User override bullet"]
+
+    # Case B: unknown-provenance education was NOT overwritten by incoming matching education.
+    assert len(prof["education"]) == 1
+    assert prof["education"][0]["cgpa"] == "9.1/10"
+    assert prof["education"][0]["university"] == "Legacy University Name"
+    assert prof["education"][0]["sync_source"] is None
+
+    # Unknown-provenance project preserved bullets, description, technologies, and link.
+    assert len(prof["projects"]) == 1
+    assert prof["projects"][0]["bullets"] == ["Implemented double-entry ledger"]
+    assert prof["projects"][0]["description"] == "User-maintained project description"
+    assert prof["projects"][0]["link"] == "https://example.com/legacy-ledger"
+
+
+@pytest.mark.asyncio
+async def test_v24_legacy_extracted_records_backfill_stable_origin_key_before_edits(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v24-legacy-origin@example.com")
+
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v24-legacy-origin@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+
+    # Seed Case A (v2.1 experience without origin_key) and Case B (v2.1 project without origin_key).
+    profile_row.experience = [
+        {
+            "company": "V21 Labs",
+            "role": "Backend Engineer",
+            "start_date": "Jan 2024",
+            "end_date": "Dec 2024",
+            "bullets": ["Built initial APIs"],
+            "source_resume_id": "v21-resume-id",
+            "source_resume_version": 1,
+            "evidence_text": "Backend Engineer | V21 Labs | Jan 2024 – Dec 2024",
+            "source_section": "EXPERIENCE",
+            "sync_source": "resume",
+        }
+    ]
+    profile_row.projects = [
+        {
+            "name": "PulseGrid",
+            "dates": "Mar 2024 – May 2024",
+            "technologies": ["Python", "FastAPI"],
+            "bullets": ["Built telemetry ingestor"],
+            "source_resume_id": "v21-resume-id",
+            "source_resume_version": 1,
+            "evidence_text": "PulseGrid | Python, FastAPI",
+            "source_section": "PROJECTS",
+            "sync_source": "resume",
+        }
+    ]
+    await db_session.commit()
+
+    prof_initial = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert prof_initial["experience"][0]["origin_key"] is None
+    assert prof_initial["projects"][0]["origin_key"] is None
+
+    # Edit BOTH role & company on v2.1 experience, edit project name, and add manual record.
+    exp_edit = dict(prof_initial["experience"][0])
+    exp_edit["role"] = "Senior Systems Architect (Renamed)"
+    exp_edit["company"] = "Nimbus Sovereign Corp (Renamed)"
+    manual_exp = {
+        "company": "Genuinely Manual Ltd",
+        "role": "Independent Advisor",
+        "start_date": "2020-01",
+        "end_date": "2021-01",
+        "is_internship": False,
+        "bullets": ["Advisory role"],
+    }
+    proj_edit = dict(prof_initial["projects"][0])
+    proj_edit["name"] = "PulseGrid Sovereign Edition"
+
+    first_save = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={"experience": [exp_edit, manual_exp], "projects": [proj_edit]},
+    )
+    assert first_save.status_code == 200
+    saved1 = first_save.json()
+    exp_origin_1 = saved1["experience"][0]["origin_key"]
+    proj_origin_1 = saved1["projects"][0]["origin_key"]
+    assert exp_origin_1 == "exp|v21 labs|backend engineer|2024-01"
+    assert proj_origin_1 is not None and proj_origin_1.startswith("proj|pulsegrid|")
+    assert saved1["experience"][0]["source_resume_id"] == "v21-resume-id"
+    assert saved1["experience"][1]["sync_source"] == "manual"
+    assert saved1["experience"][1]["origin_key"] is None
+
+    # Case C: Repeat edit must keep exact original origin_key unchanged.
+    exp_repeat = dict(saved1["experience"][0])
+    exp_repeat["role"] = "Principal Platform Architect (Second Edit)"
+    second_save = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={"experience": [exp_repeat, saved1["experience"][1]]},
+    )
+    assert second_save.status_code == 200
+    saved2 = second_save.json()
+    assert saved2["experience"][0]["origin_key"] == exp_origin_1
+
+    # Upload revised Resume B where BOTH evidence_text and formatting changed completely.
+    doc_b = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer, V21 Labs, Inc.",
+        "2024-01 – 2024-12",
+        "- Rewrote distributed event workers with revised bullet text.",
+        "",
+        "PROJECTS",
+        "PulseGrid",
+        "Mar 2024 – May 2024",
+        "Tech Stack: Python, FastAPI, Prometheus",
+        "- Added OpenTelemetry exporters and revised summary.",
+    ]:
+        doc_b.add_paragraph(ln)
+    buf_b = BytesIO()
+    doc_b.save(buf_b)
+
+    up_b = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "v21_corrected.docx",
+                buf_b.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_b.status_code == 201
+
+    final_prof = (await client.get("/api/v1/profile", headers=headers)).json()
+    # Exactly 1 overridden experience + 1 manual experience; no duplicate created.
+    assert len(final_prof["experience"]) == 2
+    assert final_prof["experience"][0]["role"] == "Principal Platform Architect (Second Edit)"
+    assert final_prof["experience"][0]["company"] == "Nimbus Sovereign Corp (Renamed)"
+    assert final_prof["experience"][0]["origin_key"] == exp_origin_1
+    assert final_prof["experience"][1]["sync_source"] == "manual"
+    assert final_prof["experience"][1]["origin_key"] is None
+
+    # Exactly 1 overridden project; no duplicate created.
+    assert len(final_prof["projects"]) == 1
+    assert final_prof["projects"][0]["name"] == "PulseGrid Sovereign Edition"
+    assert final_prof["projects"][0]["origin_key"] == proj_origin_1
+
+
+@pytest.mark.asyncio
+async def test_v24_category_specific_entity_matching_prevents_accidental_merges(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+
+    get_settings.cache_clear()
+    headers = await _register_and_auth_headers(client, "v24-entity-guards@example.com")
+
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(
+            select(User).where(User.email == "v24-entity-guards@example.com")
+        )
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+
+    # Case A: Similar project name with different dates/tech must NOT merge.
+    # Case D baseline: Seed a manual_override project that matches on strong identity.
+    # Case B: Same certification name from different issuer (AWS vs Google Cloud).
+    # Case C: Backend Engineer at Acme Labs (manual_override) overlapping with Frontend Engineer.
+    profile_row.projects = [
+        {
+            "name": "Campus Safety Dashboard",
+            "dates": "Jan 2024 – Mar 2024",
+            "technologies": ["React", "Node.js"],
+            "bullets": ["First safety dashboard"],
+            "origin_key": "proj|campus safety dashboard|2024-01..2024-03|node js,react|",
+            "sync_source": "manual_override",
+        },
+        {
+            "name": "Pulse Metrics Suite (Edited)",
+            "dates": "Feb 2024 – Apr 2024",
+            "technologies": ["Python", "FastAPI"],
+            "link": "https://github.com/org/pulse-metrics",
+            "bullets": ["Edited pulse metrics bullet"],
+            "origin_key": (
+                "proj|pulse metrics tracker|2024-02..2024-04|"
+                "fastapi,python|github.com/org/pulse-metrics"
+            ),
+            "sync_source": "manual_override",
+        },
+        {
+            "name": "Latency Monitor",
+            "dates": "May 2024 – Jul 2024",
+            "technologies": ["Go"],
+            "bullets": ["Old initial bullet"],
+            "source_resume_id": "prior-res-1",
+            "source_resume_version": 1,
+            "evidence_text": "Latency Monitor | Go",
+            "sync_source": "resume",
+        },
+    ]
+    profile_row.certifications = [
+        {
+            "name": "Cloud Architecture Certificate",
+            "issuer": "AWS",
+            "year": "2024",
+            "sync_source": "manual",
+        }
+    ]
+    profile_row.experience = [
+        {
+            "company": "Acme Labs",
+            "role": "Backend Engineer",
+            "start_date": "Jan 2024",
+            "end_date": "Dec 2024",
+            "bullets": ["Built API services"],
+            "origin_key": "exp|acme labs|backend engineer|2024-01",
+            "sync_source": "manual_override",
+        }
+    ]
+    await db_session.commit()
+
+    doc = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Frontend Engineer | Acme Labs | Jan 2024 – Dec 2024",
+        "- Built UI components.",
+        "",
+        "PROJECTS",
+        "Campus Safety Dashboards",
+        "Aug 2024 – Nov 2024",
+        "Tech Stack: Python, FastAPI",
+        "- Built second safety portal.",
+        "",
+        "Pulse Metrics Tracker",
+        "Feb 2024 – Apr 2024",
+        "Tech Stack: Python, FastAPI",
+        "https://github.com/org/pulse-metrics",
+        "- Updated upstream bullet.",
+        "",
+        "Latency Monitor",
+        "May 2024 – Jul 2024",
+        "Tech Stack: Go, Prometheus",
+        "- Corrected distributed latency tracing.",
+        "",
+        "CERTIFICATIONS",
+        "Cloud Architecture Certificate | Google Cloud | 2024",
+    ]:
+        doc.add_paragraph(ln)
+    buf = BytesIO()
+    doc.save(buf)
+
+    # Case E: repeated uploads must remain deterministic with zero extra duplicates.
+    for idx in range(2):
+        up = await client.post(
+            "/api/v1/resumes/upload",
+            headers=headers,
+            files={
+                "file": (
+                    f"guards_{idx}.docx",
+                    buf.getvalue(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert up.status_code == 201
+
+    prof = (await client.get("/api/v1/profile", headers=headers)).json()
+
+    # Case A + Case D: Campus Safety Dashboard & Dashboards stay separate;
+    # Pulse Metrics override kept; Latency Monitor updated in place.
+    proj_names = [p["name"] for p in prof["projects"]]
+    assert "Campus Safety Dashboard" in proj_names
+    assert "Campus Safety Dashboards" in proj_names
+    assert "Pulse Metrics Suite (Edited)" in proj_names
+    assert "Pulse Metrics Tracker" not in proj_names
+    latency_projs = [p for p in prof["projects"] if p["name"] == "Latency Monitor"]
+    assert len(latency_projs) == 1
+    assert latency_projs[0]["bullets"] == ["Corrected distributed latency tracing."]
+    assert len(prof["projects"]) == 4
+
+    # Case B: Same certification name from AWS vs Google Cloud remained separate.
+    cert_issuers = {(c["name"], c["issuer"]) for c in prof["certifications"]}
+    assert ("Cloud Architecture Certificate", "AWS") in cert_issuers
+    assert ("Cloud Architecture Certificate", "Google Cloud") in cert_issuers
+    assert len(prof["certifications"]) == 2
+
+    # Case C: Backend Engineer & Frontend Engineer at Acme Labs (same dates) remained separate.
+    role_pairs = {(e["company"], e["role"]) for e in prof["experience"]}
+    assert ("Acme Labs", "Backend Engineer") in role_pairs
+    assert ("Acme Labs", "Frontend Engineer") in role_pairs
+    assert len(prof["experience"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_v25_education_field_of_study_conflict_and_reconciliation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+    from app.services.profile_provenance import (
+        compute_origin_key,
+        matches_override_item,
+        records_match_for_reconciliation,
+    )
+    from app.services.resume_service import ResumeService
+
+    get_settings.cache_clear()
+
+    # Case A: Same institution, degree, graduation_year, conflicting field_of_study must NOT match.
+    cs_override = {
+        "institution": "North Valley College",
+        "degree": "Bachelor of Technology",
+        "field_of_study": "Computer Science",
+        "graduation_year": 2025,
+        "origin_key": compute_origin_key(
+            "edu",
+            {
+                "institution": "North Valley College",
+                "degree": "B.Tech",
+                "field_of_study": "Computer Science",
+                "graduation_year": 2025,
+            },
+        ),
+        "sync_source": "manual_override",
+        "source_resume_id": "res-edu-1",
+    }
+    ee_incoming = {
+        "institution": "North Valley College",
+        "degree": "Bachelor of Technology",
+        "field_of_study": "Electrical Engineering",
+        "graduation_year": 2025,
+        "origin_key": compute_origin_key(
+            "edu",
+            {
+                "institution": "North Valley College",
+                "degree": "Bachelor of Technology",
+                "field_of_study": "Electrical Engineering",
+                "graduation_year": 2025,
+            },
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "res-edu-2",
+    }
+    assert not matches_override_item("edu", cs_override, ee_incoming)
+    assert not records_match_for_reconciliation("edu", cs_override, ee_incoming)
+    reconciled_case_a = ResumeService._reconcile_section_items(
+        [cs_override], [ee_incoming], section_kind="edu"
+    )
+    assert len(reconciled_case_a) == 2
+    assert {item["field_of_study"] for item in reconciled_case_a} == {
+        "Computer Science",
+        "Electrical Engineering",
+    }
+
+    # Case B: Same field of study with equivalent formatting ("&" vs "and", "B.Tech" vs full).
+    btech_amp = {
+        "institution": "North Valley College",
+        "degree": "B.Tech",
+        "field_of_study": "Computer Science & Engineering",
+        "graduation_year": 2025,
+        "sync_source": "resume",
+        "source_resume_id": "res-edu-1",
+    }
+    btech_and = {
+        "institution": "North Valley College",
+        "degree": "Bachelor of Technology",
+        "field_of_study": "Computer Science and Engineering",
+        "graduation_year": 2025,
+        "origin_key": compute_origin_key(
+            "edu",
+            {
+                "institution": "North Valley College",
+                "degree": "Bachelor of Technology",
+                "field_of_study": "Computer Science and Engineering",
+                "graduation_year": 2025,
+            },
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "res-edu-2",
+    }
+    assert records_match_for_reconciliation("edu", btech_amp, btech_and)
+    reconciled_case_b = ResumeService._reconcile_section_items(
+        [btech_amp], [btech_and], section_kind="edu"
+    )
+    assert len(reconciled_case_b) == 1
+    assert reconciled_case_b[0]["degree"] == "Bachelor of Technology"
+
+    # Case C & Case D end-to-end: Legacy qualification without origin_key + manual override.
+    headers = await _register_and_auth_headers(client, "v25-edu-match@example.com")
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v25-edu-match@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+
+    # Seed Case C (legacy record without origin_key) and another record to edit as Case D.
+    profile_row.education = [
+        {
+            "institution": "North Valley College",
+            "degree": "B.Tech",
+            "field_of_study": "Computer Science & Engineering",
+            "graduation_year": 2025,
+            "cgpa": "9.1/10",
+            "source_resume_id": "legacy-edu-res",
+            "source_resume_version": 1,
+            "evidence_text": "B.Tech Computer Science & Engineering, North Valley College",
+            "source_section": "EDUCATION",
+            "sync_source": "resume",
+        }
+    ]
+    await db_session.commit()
+
+    # User edits education record (visible field_of_study and cgpa) via profile API -> Case D.
+    prof_0 = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert prof_0["education"][0]["origin_key"] is None
+    edu_edit = dict(prof_0["education"][0])
+    edu_edit["field_of_study"] = "Computer Science & Engineering (Honors)"
+    edu_edit["cgpa"] = "9.4/10"
+    put_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={"education": [edu_edit]},
+    )
+    assert put_resp.status_code == 200
+    saved_edu = put_resp.json()["education"][0]
+    assert saved_edu["sync_source"] == "manual_override"
+    assert saved_edu["origin_key"] is not None
+
+    # Corrected resume has the original CS & Engineering degree AND a second EE degree.
+    doc = docx.Document()
+    for ln in [
+        "EDUCATION",
+        "Bachelor of Technology, Computer Science and Engineering",
+        "North Valley College",
+        "Expected 2025",
+        "",
+        "Bachelor of Technology, Electrical Engineering",
+        "North Valley College",
+        "Expected 2025",
+    ]:
+        doc.add_paragraph(ln)
+    buf = BytesIO()
+    doc.save(buf)
+
+    up = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "edu_v25.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up.status_code == 201
+
+    final_prof = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(final_prof["education"]) == 2
+    fields = [e["field_of_study"] for e in final_prof["education"]]
+    assert "Computer Science & Engineering (Honors)" in fields
+    assert "Electrical Engineering" in fields
+    assert "Computer Science and Engineering" not in fields
+    honors = [
+        e
+        for e in final_prof["education"]
+        if e["field_of_study"] == "Computer Science & Engineering (Honors)"
+    ][0]
+    assert honors["cgpa"] == "9.4/10"
+    assert honors["sync_source"] == "manual_override"
+
+
+@pytest.mark.asyncio
+async def test_v25_employer_similarity_and_legal_suffix_reconciliation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "heuristic")
+    from app.core.config import get_settings
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.user import User
+    from app.services.profile_provenance import (
+        canon_company_text,
+        compute_origin_key,
+        matches_override_item,
+        records_match_for_reconciliation,
+    )
+    from app.services.resume_service import ResumeService
+
+    get_settings.cache_clear()
+
+    # Case A: Similar company names ("Acme Labs" vs "Acme Labs Group") must NOT merge.
+    acme_labs = {
+        "company": "Acme Labs",
+        "role": "Backend Engineer",
+        "start_date": "Jan 2024",
+        "evidence_text": "Backend Engineer | Acme Labs | Jan 2024 – Present",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Labs", "role": "Backend Engineer", "start_date": "Jan 2024"},
+        ),
+        "sync_source": "manual_override",
+        "source_resume_id": "exp-res-1",
+    }
+    acme_labs_group = {
+        "company": "Acme Labs Group",
+        "role": "Backend Engineer",
+        "start_date": "Jan 2024",
+        "evidence_text": "Backend Engineer | Acme Labs Group | Jan 2024 – Present",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Labs Group", "role": "Backend Engineer", "start_date": "Jan 2024"},
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "exp-res-2",
+    }
+    assert canon_company_text("Acme Labs Group") == "acme labs group"
+    assert not matches_override_item("exp", acme_labs, acme_labs_group)
+    assert not records_match_for_reconciliation("exp", acme_labs, acme_labs_group)
+    assert (
+        len(
+            ResumeService._reconcile_section_items(
+                [acme_labs], [acme_labs_group], section_kind="exp"
+            )
+        )
+        == 2
+    )
+
+    # Case B: Genuine legal suffix normalization ("Acme Labs LLC" vs "Acme Labs") still matches.
+    acme_llc = {
+        "company": "Acme Labs LLC",
+        "role": "Backend Engineer",
+        "start_date": "Jan 2024",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Labs LLC", "role": "Backend Engineer", "start_date": "Jan 2024"},
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "exp-res-1",
+    }
+    acme_plain = {
+        "company": "Acme Labs",
+        "role": "Backend Engineer",
+        "start_date": "Jan 2024",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Labs", "role": "Backend Engineer", "start_date": "Jan 2024"},
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "exp-res-2",
+    }
+    assert canon_company_text("Acme Labs LLC") == "acme labs"
+    assert records_match_for_reconciliation("exp", acme_llc, acme_plain)
+    reconciled_llc = ResumeService._reconcile_section_items(
+        [acme_llc], [acme_plain], section_kind="exp"
+    )
+    assert len(reconciled_llc) == 1
+    assert reconciled_llc[0]["company"] == "Acme Labs"
+
+    # Case C: Different employers ("Acme Systems" vs "Acme Solutions") must stay separate.
+    acme_systems = {
+        "company": "Acme Systems",
+        "role": "Platform Engineer",
+        "start_date": "May 2023",
+        "evidence_text": "Platform Engineer | Acme Systems | May 2023",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Systems", "role": "Platform Engineer", "start_date": "May 2023"},
+        ),
+        "sync_source": "manual_override",
+        "source_resume_id": "exp-res-1",
+    }
+    acme_solutions = {
+        "company": "Acme Solutions",
+        "role": "Platform Engineer",
+        "start_date": "May 2023",
+        "evidence_text": "Platform Engineer | Acme Solutions | May 2023",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Solutions", "role": "Platform Engineer", "start_date": "May 2023"},
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "exp-res-2",
+    }
+    assert not matches_override_item("exp", acme_systems, acme_solutions)
+    assert not records_match_for_reconciliation("exp", acme_systems, acme_solutions)
+    assert (
+        len(
+            ResumeService._reconcile_section_items(
+                [acme_systems], [acme_solutions], section_kind="exp"
+            )
+        )
+        == 2
+    )
+
+    # Case D & Case E end-to-end: User changes visible company on override retaining origin_key
+    # ("Acme Labs LLC") and distinct role ("Frontend Engineer" at Acme Labs) stays separate.
+    headers = await _register_and_auth_headers(client, "v25-emp-match@example.com")
+    await client.get("/api/v1/profile", headers=headers)
+    user_row = (
+        await db_session.execute(select(User).where(User.email == "v25-emp-match@example.com"))
+    ).scalar_one()
+    profile_row = (
+        await db_session.execute(
+            select(CandidateProfile).where(CandidateProfile.user_id == user_row.id)
+        )
+    ).scalar_one()
+
+    profile_row.experience = [
+        {
+            "company": "Renamed Visibility Corp",
+            "role": "Backend Engineer",
+            "start_date": "Jan 2024",
+            "end_date": "Dec 2024",
+            "bullets": ["User-edited company display"],
+            "origin_key": "exp|acme labs|backend engineer|2024-01",
+            "source_resume_id": "exp-orig-1",
+            "source_resume_version": 1,
+            "evidence_text": "Backend Engineer | Acme Labs LLC | Jan 2024 – Dec 2024",
+            "sync_source": "manual_override",
+        }
+    ]
+    await db_session.commit()
+
+    doc = docx.Document()
+    for ln in [
+        "EXPERIENCE",
+        "Backend Engineer | Acme Labs Limited | 2024-01 – 2024-12",
+        "- Upstream backend bullet",
+        "",
+        "Frontend Engineer | Acme Labs | Jan 2024 – Dec 2024",
+        "- Built design system",
+    ]:
+        doc.add_paragraph(ln)
+    buf = BytesIO()
+    doc.save(buf)
+
+    up = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={
+            "file": (
+                "exp_v25.docx",
+                buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up.status_code == 201
+
+    final_prof = (await client.get("/api/v1/profile", headers=headers)).json()
+    assert len(final_prof["experience"]) == 2
+    by_role = {e["role"]: e for e in final_prof["experience"]}
+    assert by_role["Backend Engineer"]["company"] == "Renamed Visibility Corp"
+    assert by_role["Backend Engineer"]["sync_source"] == "manual_override"
+    assert by_role["Frontend Engineer"]["company"] == "Acme Labs"
+    assert by_role["Frontend Engineer"]["sync_source"] == "resume"
+
+
+def test_v26_trailing_legal_suffix_normalization_preserves_internal_words() -> None:
+    from app.services.profile_provenance import (
+        canon_company_text,
+        compute_origin_key,
+        matches_override_item,
+        records_match_for_reconciliation,
+    )
+    from app.services.resume_service import ResumeService
+
+    # Internal meaningful words must NOT be stripped.
+    assert canon_company_text("Limited Systems") == "limited systems"
+    assert canon_company_text("Systems") == "systems"
+    assert canon_company_text("Acme Incorporated Technologies") == "acme incorporated technologies"
+    assert canon_company_text("Acme Technologies") == "acme technologies"
+
+    # Genuine trailing legal suffixes (Pvt. Ltd., Inc., LLC, stacked) normalize cleanly.
+    assert canon_company_text("Acme Labs LLC") == "acme labs"
+    assert canon_company_text("Acme Labs Pvt. Ltd.") == "acme labs"
+    assert canon_company_text("Acme Labs, Inc.") == "acme labs"
+    assert canon_company_text("Acme Labs, Corp., Ltd.") == "acme labs"
+    assert canon_company_text("Acme Labs") == "acme labs"
+
+    # Case 1: "Limited Systems" and "Systems" remain separate in reconciliation and overrides.
+    limited_sys = {
+        "company": "Limited Systems",
+        "role": "Platform Engineer",
+        "start_date": "Jan 2024",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Limited Systems", "role": "Platform Engineer", "start_date": "Jan 2024"},
+        ),
+        "sync_source": "manual_override",
+        "source_resume_id": "v26-r1",
+    }
+    plain_sys = {
+        "company": "Systems",
+        "role": "Platform Engineer",
+        "start_date": "Jan 2024",
+        "origin_key": compute_origin_key(
+            "exp", {"company": "Systems", "role": "Platform Engineer", "start_date": "Jan 2024"}
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "v26-r2",
+    }
+    assert not matches_override_item("exp", limited_sys, plain_sys)
+    assert not records_match_for_reconciliation("exp", limited_sys, plain_sys)
+    assert (
+        len(ResumeService._reconcile_section_items([limited_sys], [plain_sys], section_kind="exp"))
+        == 2
+    )
+
+    # Case 2: "Acme Incorporated Technologies" and "Acme Technologies" remain separate.
+    acme_inc_tech = {
+        "company": "Acme Incorporated Technologies",
+        "role": "Backend Engineer",
+        "start_date": "May 2024",
+        "origin_key": compute_origin_key(
+            "exp",
+            {
+                "company": "Acme Incorporated Technologies",
+                "role": "Backend Engineer",
+                "start_date": "May 2024",
+            },
+        ),
+        "sync_source": "manual_override",
+        "source_resume_id": "v26-r1",
+    }
+    acme_tech = {
+        "company": "Acme Technologies",
+        "role": "Backend Engineer",
+        "start_date": "May 2024",
+        "origin_key": compute_origin_key(
+            "exp",
+            {"company": "Acme Technologies", "role": "Backend Engineer", "start_date": "May 2024"},
+        ),
+        "sync_source": "resume",
+        "source_resume_id": "v26-r2",
+    }
+    assert not matches_override_item("exp", acme_inc_tech, acme_tech)
+    assert not records_match_for_reconciliation("exp", acme_inc_tech, acme_tech)
+    assert (
+        len(
+            ResumeService._reconcile_section_items(
+                [acme_inc_tech], [acme_tech], section_kind="exp"
+            )
+        )
+        == 2
+    )
+
+    # Cases 3, 4, 5: Trailing LLC, Pvt. Ltd., and Inc. reconcile cleanly to Acme Labs.
+    for variant in ("Acme Labs LLC", "Acme Labs Pvt. Ltd.", "Acme Labs, Inc."):
+        prev_rec = {
+            "company": variant,
+            "role": "Backend Engineer",
+            "start_date": "Jan 2024",
+            "origin_key": compute_origin_key(
+                "exp", {"company": variant, "role": "Backend Engineer", "start_date": "Jan 2024"}
+            ),
+            "sync_source": "resume",
+            "source_resume_id": "v26-r1",
+        }
+        next_rec = {
+            "company": "Acme Labs",
+            "role": "Backend Engineer",
+            "start_date": "Jan 2024",
+            "origin_key": compute_origin_key(
+                "exp",
+                {"company": "Acme Labs", "role": "Backend Engineer", "start_date": "Jan 2024"},
+            ),
+            "sync_source": "resume",
+            "source_resume_id": "v26-r2",
+        }
+        assert records_match_for_reconciliation("exp", prev_rec, next_rec)
+        reconciled = ResumeService._reconcile_section_items(
+            [prev_rec], [next_rec], section_kind="exp"
+        )
+        assert len(reconciled) == 1
+        assert reconciled[0]["company"] == "Acme Labs"

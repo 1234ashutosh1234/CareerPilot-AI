@@ -30,6 +30,10 @@ class EducationItemSchema(BaseModel):
     location: str | None = None
     evidence_text: str | None = None
     source_section: str | None = None
+    origin_key: str | None = None
+    source_resume_id: str | None = None
+    source_resume_version: int | None = None
+    sync_source: str | None = None
 
 
 class ExperienceItemSchema(BaseModel):
@@ -46,6 +50,10 @@ class ExperienceItemSchema(BaseModel):
     bullets: list[str] = Field(default_factory=list)
     evidence_text: str | None = None
     source_section: str | None = None
+    origin_key: str | None = None
+    source_resume_id: str | None = None
+    source_resume_version: int | None = None
+    sync_source: str | None = None
 
 
 class ProjectItemSchema(BaseModel):
@@ -59,6 +67,10 @@ class ProjectItemSchema(BaseModel):
     bullets: list[str] = Field(default_factory=list)
     evidence_text: str | None = None
     source_section: str | None = None
+    origin_key: str | None = None
+    source_resume_id: str | None = None
+    source_resume_version: int | None = None
+    sync_source: str | None = None
 
 
 class CertificationItemSchema(BaseModel):
@@ -69,6 +81,10 @@ class CertificationItemSchema(BaseModel):
     year: str | None = None
     evidence_text: str | None = None
     source_section: str | None = None
+    origin_key: str | None = None
+    source_resume_id: str | None = None
+    source_resume_version: int | None = None
+    sync_source: str | None = None
 
 
 class AchievementItemSchema(BaseModel):
@@ -78,6 +94,10 @@ class AchievementItemSchema(BaseModel):
     description: str | None = None
     evidence_text: str | None = None
     source_section: str | None = None
+    origin_key: str | None = None
+    source_resume_id: str | None = None
+    source_resume_version: int | None = None
+    sync_source: str | None = None
 
 
 class LeadershipItemSchema(BaseModel):

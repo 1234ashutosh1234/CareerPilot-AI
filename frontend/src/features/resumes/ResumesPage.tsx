@@ -336,6 +336,46 @@ export function ResumesPage() {
                 </div>
               </div>
 
+              {(detailQuery.data.parsed_data.leadership?.length ?? 0) > 0 && (
+                <div>
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                      Leadership &amp; Positions of Responsibility (
+                      {detailQuery.data.parsed_data.leadership?.length ?? 0})
+                    </p>
+                    <span className="text-[11px] text-slate-500">
+                      Stored in Resume v{detailQuery.data.version_number} parsed_data (read-only)
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {detailQuery.data.parsed_data.leadership?.map((item, idx) => (
+                      <div
+                        key={`${item.role}-${item.organization ?? 'org'}-${item.dates ?? idx}`}
+                        className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-white">{item.role}</span>
+                          {item.dates && <span className="text-slate-400">{item.dates}</span>}
+                        </div>
+                        {item.organization && (
+                          <p className="mt-0.5 text-slate-300">{item.organization}</p>
+                        )}
+                        {item.description && (
+                          <p className="mt-1 text-slate-400">{item.description}</p>
+                        )}
+                        {item.bullets.length > 0 && (
+                          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-slate-300">
+                            {item.bullets.map((bullet, bIdx) => (
+                              <li key={`${item.role}-${bullet.slice(0, 32)}-${bIdx}`}>{bullet}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <p className="mb-2 text-xs font-medium uppercase tracking-wider text-slate-400">
                   Indexed RAG Chunks ({detailQuery.data.chunks.length})
@@ -418,7 +458,14 @@ export function ResumesPage() {
       </div>
 
       {/* Editable Candidate Profile Synced from Resume */}
-      {profileQuery.data && <ProfileEditor profile={profileQuery.data} />}
+      {profileQuery.data && (
+        <ProfileEditor
+          profile={profileQuery.data}
+          leadership={detailQuery.data?.parsed_data?.leadership}
+          leadershipSourceFilename={detailQuery.data?.original_filename}
+          leadershipSourceVersion={detailQuery.data?.version_number}
+        />
+      )}
     </div>
   );
 }

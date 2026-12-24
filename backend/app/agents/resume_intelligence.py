@@ -21,6 +21,7 @@ from app.schemas.resume import (
 from app.services.resume_parser import (
     ResumeSection,
     extract_project_title,
+    split_multi_entry_line,
     split_project_blocks,
 )
 
@@ -47,10 +48,10 @@ EXPECTED_YEAR_RE = re.compile(
 )
 _DATE_TOKEN = (
     r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{4}|"
-    r"(?:spring|summer|fall|autumn|winter)\s+\d{4}|\d{1,2}/\d{4}|\d{4})"
+    r"(?:spring|summer|fall|autumn|winter)\s+\d{4}|\d{4}[-/]\d{1,2}|\d{1,2}/\d{4}|\d{4})"
 )
 DATE_RANGE_RE = re.compile(
-    rf"\b({_DATE_TOKEN})\s*[-–—]+\s*({_DATE_TOKEN}|present|current|ongoing)\b",
+    rf"\b({_DATE_TOKEN})\s*[-–—·]+\s*({_DATE_TOKEN}|present|current|ongoing)\b",
     re.I,
 )
 DATE_RANGE_TO_RE = re.compile(
@@ -272,9 +273,14 @@ class ResumeIntelligenceAgent:
         for sec in sections:
             by_name.setdefault(sec.canonical_name, []).append(sec)
 
+        has_structured_sections = any(s.canonical_name != "header" for s in sections)
         header_text = "\n".join(s.content for s in by_name.get("header", []))
         candidate_name = _extract_candidate_name(header_text or raw_text)
-        contact = _extract_contact_details(header_text or raw_text)
+        contact = _extract_contact_details(
+            header_text or raw_text,
+            allow_location=bool(header_text),
+            has_structured_sections=has_structured_sections,
+        )
 
         summary_text = "\n".join(s.content for s in by_name.get("summary", [])) or None
         education_items = _extract_education(by_name.get("education", []))
@@ -348,16 +354,111 @@ def _extract_candidate_name(text: str) -> str | None:
     return None
 
 
-def _extract_contact_details(text: str) -> ContactDetailsSchema:
+_BARE_CONTACT_LABEL_RE = re.compile(
+    r"^(?:linkedin|github|portfolio|website|blog|email|e-mail|phone|mobile|links?)$",
+    re.I,
+)
+
+
+_HEADER_PROSE_CLAUSE_RE = re.compile(
+    r"\b(?:is|am|are|was|were|have|has|had|lives?|living|resides?|residing|"
+    r"stays?|staying|hailing|built|building|developed|developing|designed|"
+    r"worked|working|created|seeking|experienced|passionate|dedicated|"
+    r"aspiring|teams|application|with|across|between)\b",
+    re.I,
+)
+
+
+def _has_contact_signal_line(line: str) -> bool:
+    return bool(
+        "|" in line
+        or "@" in line
+        or "http" in line.lower()
+        or PHONE_RE.search(line)
+        or re.match(r"^location\s*:", line, re.I)
+    )
+
+
+def _extract_bounded_header_lines(
+    text: str, *, candidate_name: str | None, has_structured_sections: bool
+) -> list[str]:
+    max_lines = 4 if has_structured_sections else 3
+    header_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if candidate_name and line == candidate_name:
+            continue
+        has_contact_signal = _has_contact_signal_line(line)
+        if re.match(r"^\s*[•●▪▫◦\-*–—]\s+", raw_line):
+            break
+        if not has_contact_signal and (
+            _LOCATION_PROSE_PREFIX_RE.match(line)
+            or _HEADER_PROSE_CLAUSE_RE.search(line)
+            or line.endswith(".")
+        ):
+            break
+        header_lines.append(line)
+        if len(header_lines) >= max_lines:
+            break
+    return header_lines
+
+
+def _extract_contact_details(
+    text: str, *, allow_location: bool = True, has_structured_sections: bool = True
+) -> ContactDetailsSchema:
     email_match = EMAIL_RE.search(text)
     phone_match = PHONE_RE.search(text)
     linkedin_match = LINKEDIN_RE.search(text)
     github_match = GITHUB_RE.search(text)
+
+    portfolio: str | None = None
+    for url_match in URL_RE.finditer(text):
+        url = url_match.group(0).rstrip(".,);]")
+        lower_url = url.lower()
+        if "linkedin.com" in lower_url or "github.com" in lower_url:
+            continue
+        if lower_url.startswith(("http://", "https://")):
+            portfolio = url
+            break
+
+    location: str | None = None
+    if allow_location:
+        candidate_name = _extract_candidate_name(text)
+        bounded_lines = _extract_bounded_header_lines(
+            text,
+            candidate_name=candidate_name,
+            has_structured_sections=has_structured_sections,
+        )
+        for line_idx, line in enumerate(bounded_lines):
+            has_header_cue = _has_contact_signal_line(line)
+            if not has_structured_sections and not has_header_cue:
+                continue
+            if has_structured_sections and not has_header_cue and line_idx >= 2:
+                continue
+            for raw_seg in line.split("|"):
+                seg = EMAIL_RE.sub("", raw_seg)
+                seg = PHONE_RE.sub("", seg)
+                seg = URL_RE.sub("", seg)
+                seg = LINKEDIN_RE.sub("", seg)
+                seg = GITHUB_RE.sub("", seg)
+                seg = seg.strip(" ,|-–—•·")
+                if not seg or _BARE_CONTACT_LABEL_RE.fullmatch(seg):
+                    continue
+                if _looks_like_location(seg):
+                    location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
+                    break
+            if location:
+                break
+
     return ContactDetailsSchema(
         email=email_match.group(0) if email_match else None,
         phone=phone_match.group(0).strip() if phone_match else None,
+        location=location,
         linkedin=linkedin_match.group(0) if linkedin_match else None,
         github=github_match.group(0) if github_match else None,
+        portfolio=portfolio,
     )
 
 
@@ -408,26 +509,67 @@ _COMPANY_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|llc|llp|ltd|limited|corp|corporation|gmbh|pvt\.?\s*ltd|plc|co)\b\.?",
     re.I,
 )
+_COMPANY_NAME_HINT_RE = re.compile(
+    r"\b(?:labs?|systems?|technologies|solutions?|services?|software|studios?|ventures?|"
+    r"analytics|consulting|digital|networks?|robotics|computing|dynamics|group)\b",
+    re.I,
+)
 _EXPERIENCE_ROLE_WORDS_RE = re.compile(
-    r"\b(?:intern|internship|engineer|developer|architect|analyst|manager|lead|consultant|"
-    r"scientist|specialist|associate|trainee|director)\b",
+    r"\b(?:intern|internship|engineer|developer|architect|analyst|manager|lead|"
+    r"designer|fellow|assistant|researcher|co[\s-]?founder|founder|cto|ceo|cfo|coo|vp|"
+    r"member\s+of\s+technical\s+staff|postdoc|instructor|lecturer|professor|"
+    r"programmer|technician|officer|coordinator|consultant|scientist|specialist|"
+    r"associate|trainee|director)\b",
     re.I,
 )
 _CERT_EXAM_CODE_RE = re.compile(r"^(?=.*\d)[A-Z0-9][A-Z0-9\-/.]{1,19}$", re.I)
+
+
+_LOCATION_PROSE_PREFIX_RE = re.compile(
+    r"^(?:lives?|living|resides?|residing|stays?|staying|hailing|born|raised|"
+    r"built|building|developed|developing|designed|created|engineered|implemented|"
+    r"deployed|worked|working|led|managed|based|located|headquartered|serving|"
+    r"operating|available|relocating|studying|pursuing|graduating|graduated|"
+    r"completed|learned|passionate|seeking|looking|interested|experienced|"
+    r"from|in|at|on|for|with|using|via|across|near)\b",
+    re.I,
+)
+_LOCATION_PROSE_CONNECTOR_RE = re.compile(
+    r"\b(?:in|at|from|with|across|near|for|to|of|an|the|and|my|our|"
+    r"lives?|living|built|developed|worked|working|teams|application)\b",
+    re.I,
+)
 
 
 def _looks_like_location(segment: str) -> bool:
     candidate = re.sub(r"^location\s*:\s*", "", segment.strip(), flags=re.I).strip()
     if not candidate or len(candidate) > 60:
         return False
+    if _BARE_CONTACT_LABEL_RE.fullmatch(candidate):
+        return False
+    if "&" in candidate:
+        return False
+    if re.search(
+        r"\b(?:leadership|certifications?|achievements?|projects?|experience|"
+        r"internships?|education|skills|awards?|summary)\b",
+        candidate,
+        re.I,
+    ):
+        return False
     if _DEGREE_LINE_RE.search(candidate) or CGPA_RE.search(candidate) or YEAR_RE.search(candidate):
         return False
-    if _INSTITUTION_HINT_RE.search(candidate) or "http" in candidate.lower():
-        return False
-    if _COMPANY_SUFFIX_RE.search(candidate):
+    if _INSTITUTION_HINT_RE.search(candidate) or "http" in candidate.lower() or "@" in candidate:
         return False
     if re.match(r"^location\s*:", segment.strip(), re.I):
         return True
+    if _LOCATION_PROSE_PREFIX_RE.match(candidate) or _LOCATION_PROSE_CONNECTOR_RE.search(candidate):
+        return False
+    if (
+        _COMPANY_SUFFIX_RE.search(candidate)
+        or _EXPERIENCE_ROLE_WORDS_RE.search(candidate)
+        or _COMPANY_NAME_HINT_RE.search(candidate)
+    ):
+        return False
     if candidate.lower() in {"remote", "hybrid", "onsite", "on-site"}:
         return True
     parts = [p.strip() for p in candidate.split(",") if p.strip()]
@@ -505,20 +647,26 @@ def _split_education_blocks(content: str) -> list[list[str]]:
             next_in_block = u
             break
 
-        next_has_degree_or_grade = bool(
-            next_in_block
-            and (_DEGREE_LINE_RE.search(next_in_block) or CGPA_RE.search(next_in_block))
-        )
+        next_has_degree = bool(next_in_block and _DEGREE_LINE_RE.search(next_in_block))
+        current_has_institution = any(_INSTITUTION_HINT_RE.search(item) for item in current)
+        current_has_degree = any(_DEGREE_LINE_RE.search(item) for item in current)
         current_has_university = any("university" in item.lower() for item in current)
         is_affiliated_univ_line = (
             "university" in line.lower()
             and not _DEGREE_LINE_RE.search(line)
             and not current_has_university
-            and not next_has_degree_or_grade
+            and not next_has_degree
+        )
+        starts_consecutive_degree_record = bool(
+            current
+            and current_has_institution
+            and current_has_degree
+            and _DEGREE_LINE_RE.search(line)
         )
 
-        if (
+        if starts_consecutive_degree_record or (
             current
+            and current_has_institution
             and _has_degree_or_grade(current)
             and _INSTITUTION_HINT_RE.search(line)
             and not re.match(r"^(?:affiliated\s+to|university\s*:)", line, re.I)
@@ -532,6 +680,27 @@ def _split_education_blocks(content: str) -> list[list[str]]:
     if current:
         blocks.append(current)
     return blocks
+
+
+_DEGREE_HEAD_RE = (
+    r"(?:"
+    r"(?:bachelor|master|doctor)(?:'s)?\s+of\s+"
+    r"(?:technology|engineering|science|arts|commerce|business\s+administration|"
+    r"computer\s+applications|philosophy)|"
+    r"associate(?:'s)?\s+of\s+[a-z&.]+|"
+    r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|b\.?\s*s\.?|b\.?\s*a\.?|b\.?\s*com\.?|b\.?\s*c\.?\s*a\.?|"
+    r"m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?|m\.?\s*s\.?|m\.?\s*b\.?\s*a\.?|m\.?\s*c\.?\s*a\.?|"
+    r"ph\.?\s*d\.?|bachelor(?:'s)?|master(?:'s)?|diploma|"
+    r"class\s+(?:xii|xi|x|12th|10th)|higher\s+secondary|senior\s+secondary|hsc|ssc"
+    r")"
+)
+
+
+def _clean_degree_field(raw_field: str) -> str:
+    cleaned = re.sub(r"\(\s*\)$", "", raw_field.strip()).strip(" ,-–—:")
+    if cleaned.startswith("(") and cleaned.endswith(")") and cleaned.count("(") == 1:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
 
 
 def _split_degree_and_field(segment: str) -> tuple[str | None, str | None]:
@@ -548,21 +717,30 @@ def _split_degree_and_field(segment: str) -> tuple[str | None, str | None]:
     if not clean or not _DEGREE_LINE_RE.search(clean):
         return None, None
 
+    comma_match = re.match(
+        rf"^({_DEGREE_HEAD_RE})\s*,\s*(.+)$",
+        clean,
+        re.I,
+    )
+    if comma_match:
+        candidate_field = _clean_degree_field(comma_match.group(2))
+        if candidate_field and not YEAR_RE.fullmatch(candidate_field):
+            return comma_match.group(1).strip(), candidate_field
+        return comma_match.group(1).strip(), None
+
     in_match = re.match(
-        r"^((?:.*?\b)?(?:bachelor(?:'s)?(?:\s+of\s+[a-z&.]+)?|master(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
-        r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|b\.?\s*s\.?|b\.?\s*a\.?|b\.?\s*com\.?|b\.?\s*c\.?\s*a\.?|"
-        r"m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?|m\.?\s*s\.?|m\.?\s*b\.?\s*a\.?|m\.?\s*c\.?\s*a\.?|"
-        r"diploma))\s+(?:in|of)\s+(.+)$",
+        rf"^({_DEGREE_HEAD_RE})\s+"
+        r"(?:in|of(?!\s+(?:technology|engineering|science|arts|commerce|philosophy|"
+        r"business\s+administration|computer\s+applications)\b))\s+(.+)$",
         clean,
         re.I,
     )
     if in_match:
-        return in_match.group(1).strip(), in_match.group(2).strip(" -–—()")
+        cleaned_field = _clean_degree_field(in_match.group(2))
+        return in_match.group(1).strip(), (cleaned_field or None)
 
     paren_match = re.match(
-        r"^((?:.*?\b)?(?:bachelor(?:'s)?(?:\s+of\s+[a-z&.]+)?|master(?:'s)?(?:\s+of\s+[a-z&.]+)?|"
-        r"b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc\.?|m\.?\s*tech|m\.?\s*e\.?|m\.?\s*sc\.?))\s*"
-        r"(?:\(([^)]+)\)|[-–—:]\s*(.+))$",
+        rf"^({_DEGREE_HEAD_RE})\s*(?:\(([^)]+)\)|[-–—:]\s*(.+))$",
         clean,
         re.I,
     )
@@ -638,7 +816,37 @@ def _extract_education(sections: list[ResumeSection]) -> list[EducationItemSchem
                     clean_inst = DATE_RANGE_RE.sub("", seg)
                     clean_inst = EXPECTED_YEAR_RE.sub("", clean_inst).strip(" ,|-–—")
                     inst_name, trailing_loc = _split_trailing_location(clean_inst)
-                    institution = inst_name or clean_inst
+                    base_inst = inst_name or clean_inst
+                    if (
+                        university is None
+                        and "," in base_inst
+                        and "university" in base_inst.lower()
+                        and re.search(
+                            r"\b(?:college|institute|school|academy|polytechnic)\b",
+                            base_inst,
+                            re.I,
+                        )
+                    ):
+                        comma_parts = [p.strip() for p in base_inst.split(",") if p.strip()]
+                        if (
+                            len(comma_parts) >= 2
+                            and re.search(
+                                r"\b(?:college|institute|school|academy|polytechnic)\b",
+                                comma_parts[0],
+                                re.I,
+                            )
+                            and "university" in comma_parts[1].lower()
+                        ):
+                            institution = comma_parts[0]
+                            university = comma_parts[1]
+                            if len(comma_parts) >= 3 and not location:
+                                remainder_loc = ", ".join(comma_parts[2:])
+                                if _looks_like_location(remainder_loc):
+                                    location = remainder_loc
+                        else:
+                            institution = base_inst
+                    else:
+                        institution = base_inst
                     if trailing_loc and not location:
                         location = trailing_loc
                     continue
@@ -836,6 +1044,20 @@ def _extract_experience(
             elif re.search(r"\s+at\s+", primary, re.I):
                 left, right = re.split(r"\s+at\s+", primary, maxsplit=1, flags=re.I)
                 role, company = left.strip(), right.strip()
+            elif ", " in primary:
+                left, right = primary.split(", ", 1)
+                left_clean = left.strip()
+                right_clean = right.strip()
+                if (
+                    left_clean
+                    and right_clean
+                    and _EXPERIENCE_ROLE_WORDS_RE.search(left_clean)
+                    and not _COMPANY_SUFFIX_RE.fullmatch(right_clean)
+                    and not _looks_like_location(right_clean)
+                ):
+                    role, company = left_clean, right_clean
+                else:
+                    company = primary
             else:
                 company = primary
 
@@ -878,7 +1100,7 @@ def _extract_projects(sections: list[ResumeSection]) -> list[ProjectItemSchema]:
         r"^(?:tech(?:nologies)?(?:\s+stack|\s+used)?|stack|tools?|built\s+with)\s*:\s*(.+)$",
         re.I,
     )
-    desc_label_re = re.compile(r"^(?:description|overview|summary)\s*:\s*(.+)$", re.I)
+    desc_label_re = re.compile(r"^(?:focus|description|overview|summary)\s*:\s*(.+)$", re.I)
     link_label_re = re.compile(
         r"^(?:links?|urls?|github|repo(?:sitory)?|demo|live(?:\s+demo)?)\s*:\s*(.+)$",
         re.I,
@@ -986,58 +1208,69 @@ def _extract_certifications(sections: list[ResumeSection]) -> list[Certification
             clean = _strip_bullet(line)
             if not clean:
                 continue
+            clean = re.sub(
+                r"^(?:certifications?(?:\s*(?:&|and)\s*awards?)?|certificates?|awards?)\s*:\s*",
+                "",
+                clean,
+                flags=re.I,
+            ).strip()
+            for entry_text in split_multi_entry_line(clean):
+                year: str | None = None
+                issuer: str | None = None
+                name = entry_text
 
-            year: str | None = None
-            issuer: str | None = None
-            name = clean
+                # Extract trailing or parenthesized year cleanly.
+                paren_year = re.search(r"\(([^)]*?\b(20[0-3]\d|19[89]\d)\b[^)]*)\)\s*$", name)
+                if paren_year:
+                    year = paren_year.group(2)
+                    inner = paren_year.group(1).replace(year, "").strip(" ,|-–—")
+                    base_name = name[: paren_year.start()].strip(" ,|-–—")
+                    if inner and _CERT_EXAM_CODE_RE.fullmatch(inner):
+                        name = f"{base_name} ({inner})"
+                    else:
+                        if inner and not inner.lower().startswith("expected"):
+                            issuer = inner
+                        name = base_name
+                else:
+                    year_match = re.search(r"(?:[|;,\-–—]\s*|\s+)(20[0-3]\d|19[89]\d)\s*$", name)
+                    if year_match:
+                        year = year_match.group(1)
+                        name = name[: year_match.start()].strip(" ,|;-–—")
 
-            # Extract trailing or parenthesized year cleanly.
-            paren_year = re.search(r"\(([^)]*?\b(20[0-3]\d|19[89]\d)\b[^)]*)\)\s*$", name)
-            if paren_year:
-                year = paren_year.group(2)
-                inner = paren_year.group(1).replace(year, "").strip(" ,|-–—")
-                if inner and not inner.lower().startswith("expected"):
-                    issuer = inner
-                name = name[: paren_year.start()].strip(" ,|-–—")
-            else:
-                year_match = re.search(r"(?:[|,\-–—]\s*|\s+)(20[0-3]\d|19[89]\d)\s*$", name)
-                if year_match:
-                    year = year_match.group(1)
-                    name = name[: year_match.start()].strip(" ,|-–—")
+                if "|" in name or ";" in name:
+                    delim = "|" if "|" in name else ";"
+                    parts = [p.strip() for p in name.split(delim) if p.strip()]
+                    if len(parts) >= 2:
+                        name = parts[0]
+                        issuer = issuer or parts[1]
+                elif by_match := re.match(r"^(.+?)\s+(?:issued\s+)?by\s+(.+)$", name, re.I):
+                    name = by_match.group(1).strip(" ,|-–—")
+                    issuer = issuer or by_match.group(2).strip(" ,|-–—")
+                elif dash_match := re.match(r"^(.+?)\s+[-–—]\s+(.+)$", name):
+                    right = dash_match.group(2).strip()
+                    if right.lower() not in _CERT_TIER_WORDS and not any(
+                        right.lower().endswith(tier) for tier in _CERT_TIER_WORDS
+                    ):
+                        name = dash_match.group(1).strip()
+                        issuer = issuer or right
+                elif paren_issuer := re.match(r"^(.+?)\s*\(([^)]+)\)\s*$", name):
+                    candidate_issuer = paren_issuer.group(2).strip()
+                    if (
+                        candidate_issuer.lower() not in _CERT_TIER_WORDS
+                        and not _CERT_EXAM_CODE_RE.fullmatch(candidate_issuer)
+                    ):
+                        name = paren_issuer.group(1).strip()
+                        issuer = issuer or candidate_issuer
 
-            if "|" in name:
-                parts = [p.strip() for p in name.split("|") if p.strip()]
-                if len(parts) >= 2:
-                    name = parts[0]
-                    issuer = issuer or parts[1]
-            elif by_match := re.match(r"^(.+?)\s+(?:issued\s+)?by\s+(.+)$", name, re.I):
-                name = by_match.group(1).strip(" ,|-–—")
-                issuer = issuer or by_match.group(2).strip(" ,|-–—")
-            elif dash_match := re.match(r"^(.+?)\s+[-–—]\s+(.+)$", name):
-                right = dash_match.group(2).strip()
-                if right.lower() not in _CERT_TIER_WORDS and not any(
-                    right.lower().endswith(tier) for tier in _CERT_TIER_WORDS
-                ):
-                    name = dash_match.group(1).strip()
-                    issuer = issuer or right
-            elif paren_issuer := re.match(r"^(.+?)\s*\(([^)]+)\)\s*$", name):
-                candidate_issuer = paren_issuer.group(2).strip()
-                if (
-                    candidate_issuer.lower() not in _CERT_TIER_WORDS
-                    and not _CERT_EXAM_CODE_RE.fullmatch(candidate_issuer)
-                ):
-                    name = paren_issuer.group(1).strip()
-                    issuer = issuer or candidate_issuer
-
-            items.append(
-                CertificationItemSchema(
-                    name=name,
-                    issuer=issuer,
-                    year=year,
-                    evidence_text=clean,
-                    source_section=sec.original_heading,
+                items.append(
+                    CertificationItemSchema(
+                        name=name,
+                        issuer=issuer,
+                        year=year,
+                        evidence_text=entry_text,
+                        source_section=sec.original_heading,
+                    )
                 )
-            )
     return items
 
 
