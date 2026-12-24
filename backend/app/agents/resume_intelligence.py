@@ -35,6 +35,42 @@ URL_RE = re.compile(
     r"(?:https?://\S+|(?:www\.)?(?:github|gitlab|bitbucket)\.[A-Za-z]{2,}/\S+)",
     re.I,
 )
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9@._-])"
+    r"(?:www\.)?"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.(?:in|dev|io|me|co|org|net|com|ai|tech|app|site|xyz|studio|design|cloud|page|pro|uk|us|ca|de|au))"
+    r"(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?"
+    r"(?![A-Za-z0-9._-])",
+    re.I,
+)
+_NON_PORTFOLIO_DOMAINS = {
+    "linkedin.com",
+    "www.linkedin.com",
+    "github.com",
+    "www.github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "gmail.com",
+    "yahoo.com",
+    "outlook.com",
+    "hotmail.com",
+    "icloud.com",
+    "live.com",
+    "proton.me",
+    "protonmail.com",
+    "coursera.org",
+    "udemy.com",
+    "edx.org",
+    "deeplearning.ai",
+    "huggingface.co",
+    "kaggle.com",
+}
+_NON_PORTFOLIO_ABBREV_RE = re.compile(
+    r"^(?:[bm]\.(?:tech|com|e|ed|sc|des|arch)|ph\.d|v\d+(?:\.\d+)*)$",
+    re.I,
+)
 CGPA_RE = re.compile(
     r"(?:CGPA|GPA)\s*[:\-]?\s*(\d(?:\.\d{1,2})?(?:\s*/\s*(?:10|4(?:\.0)?))?)",
     re.I,
@@ -86,7 +122,26 @@ _CERT_TIER_WORDS = {
     "architect",
     "administrator",
     "engineer",
+    "elite",
+    "silver",
+    "gold",
+    "bronze",
+    "topper",
+    "distinction",
+    "honors",
 }
+_KNOWN_VENDOR_PREFIX_RE = re.compile(
+    r"^(?:microsoft|oracle|nptel|aws|amazon|azure|google|gcp|ibm|meta|cisco|comptia|"
+    r"coursera|udemy|edx|databricks|snowflake|salesforce|red\s+hat|linux\s+foundation)\b",
+    re.I,
+)
+_EXPLICIT_CERT_ISSUER_RE = re.compile(
+    r"^(?:coursera|udemy|edx|nptel|deeplearning\.ai|udacity|pluralsight|datacamp|"
+    r"linkedin\s+learning|microsoft(?:\s+learn)?|aws(?:\s+academy)?|amazon(?:\s+web\s+services)?|"
+    r"google(?:\s+cloud)?|gcp|oracle|cisco|comptia|freecodecamp|ibm|meta|databricks|snowflake)$|"
+    r"\b(?:university|institute|college|academy|school|foundation|labs?|iit|nit|iiit)\b",
+    re.I,
+)
 
 KNOWN_LANGUAGES = [
     "Python",
@@ -281,6 +336,24 @@ class ResumeIntelligenceAgent:
             allow_location=bool(header_text),
             has_structured_sections=has_structured_sections,
         )
+        extraction_warnings = list(warnings or [])
+        header_scope = header_text or "\n".join(
+            _extract_bounded_header_lines(
+                raw_text,
+                candidate_name=candidate_name,
+                has_structured_sections=has_structured_sections,
+            )
+        )
+        if header_scope:
+            if contact.linkedin is None and re.search(r"\blinkedin\b", header_scope, re.I):
+                extraction_warnings.append(
+                    "Header references LinkedIn without an extractable profile URL; "
+                    "link left empty."
+                )
+            if contact.github is None and re.search(r"\bgithub\b", header_scope, re.I):
+                extraction_warnings.append(
+                    "Header references GitHub without an extractable profile URL; link left empty."
+                )
 
         summary_text = "\n".join(s.content for s in by_name.get("summary", [])) or None
         education_items = _extract_education(by_name.get("education", []))
@@ -335,7 +408,7 @@ class ResumeIntelligenceAgent:
             achievements=achievements,
             leadership=leadership,
             extraction_provider="heuristic",
-            warnings=warnings or [],
+            warnings=extraction_warnings,
         )
 
 
@@ -344,7 +417,13 @@ def _extract_candidate_name(text: str) -> str | None:
         line = raw_line.strip()
         if not line:
             continue
-        if EMAIL_RE.search(line) or PHONE_RE.search(line) or "http" in line.lower():
+        if (
+            EMAIL_RE.search(line)
+            or PHONE_RE.search(line)
+            or "http" in line.lower()
+            or _DEGREE_LINE_RE.search(line)
+            or _extract_valid_bare_domains(line)
+        ):
             continue
         words = line.split()
         if 1 <= len(words) <= 4 and all(
@@ -369,6 +448,36 @@ _HEADER_PROSE_CLAUSE_RE = re.compile(
 )
 
 
+def _extract_valid_bare_domains(line: str) -> list[str]:
+    """Return bare domain tokens in line excluding emails, non-portfolio hosts, and degree forms."""
+    masked = EMAIL_RE.sub(" ", line)
+    masked = URL_RE.sub(" ", masked)
+    masked = LINKEDIN_RE.sub(" ", masked)
+    masked = GITHUB_RE.sub(" ", masked)
+    found: list[str] = []
+    for match in _BARE_DOMAIN_RE.finditer(masked):
+        raw_domain = match.group(0).strip(".,);]")
+        host = raw_domain.split("/", 1)[0].lower()
+        first_label = host.split(".", 1)[0]
+        if host in _NON_PORTFOLIO_DOMAINS or _NON_PORTFOLIO_ABBREV_RE.fullmatch(host):
+            continue
+        if len(first_label) < 2 and not raw_domain.lower().startswith("www."):
+            continue
+        found.append(raw_domain)
+    return found
+
+
+def _extract_bare_portfolio_domain(lines: list[str]) -> str | None:
+    for line in lines:
+        for raw_domain in _extract_valid_bare_domains(line):
+            return (
+                raw_domain
+                if raw_domain.lower().startswith(("http://", "https://"))
+                else f"https://{raw_domain}"
+            )
+    return None
+
+
 def _has_contact_signal_line(line: str) -> bool:
     return bool(
         "|" in line
@@ -376,6 +485,7 @@ def _has_contact_signal_line(line: str) -> bool:
         or "http" in line.lower()
         or PHONE_RE.search(line)
         or re.match(r"^location\s*:", line, re.I)
+        or _extract_valid_bare_domains(line)
     )
 
 
@@ -413,6 +523,13 @@ def _extract_contact_details(
     linkedin_match = LINKEDIN_RE.search(text)
     github_match = GITHUB_RE.search(text)
 
+    candidate_name = _extract_candidate_name(text)
+    bounded_lines = _extract_bounded_header_lines(
+        text,
+        candidate_name=candidate_name,
+        has_structured_sections=has_structured_sections,
+    )
+
     portfolio: str | None = None
     for url_match in URL_RE.finditer(text):
         url = url_match.group(0).rstrip(".,);]")
@@ -422,15 +539,11 @@ def _extract_contact_details(
         if lower_url.startswith(("http://", "https://")):
             portfolio = url
             break
+    if portfolio is None:
+        portfolio = _extract_bare_portfolio_domain(bounded_lines)
 
     location: str | None = None
     if allow_location:
-        candidate_name = _extract_candidate_name(text)
-        bounded_lines = _extract_bounded_header_lines(
-            text,
-            candidate_name=candidate_name,
-            has_structured_sections=has_structured_sections,
-        )
         for line_idx, line in enumerate(bounded_lines):
             has_header_cue = _has_contact_signal_line(line)
             if not has_structured_sections and not has_header_cue:
@@ -443,7 +556,9 @@ def _extract_contact_details(
                 seg = URL_RE.sub("", seg)
                 seg = LINKEDIN_RE.sub("", seg)
                 seg = GITHUB_RE.sub("", seg)
-                seg = seg.strip(" ,|-–—•·")
+                for bare_domain in _extract_valid_bare_domains(seg):
+                    seg = seg.replace(bare_domain, "")
+                seg = seg.strip(" ,|-–—•·()")
                 if not seg or _BARE_CONTACT_LABEL_RE.fullmatch(seg):
                     continue
                 if _looks_like_location(seg):
@@ -891,6 +1006,147 @@ def _extract_education(sections: list[ResumeSection]) -> list[EducationItemSchem
     return items
 
 
+def _has_date_range(text: str) -> bool:
+    return _extract_date_range(text)[2] is not None
+
+
+def _is_date_only_line(text: str) -> bool:
+    _, _, span = _extract_date_range(text)
+    if not span:
+        return False
+    return not text.replace(span, "").strip(" ,|-–—()")
+
+
+def _ends_with_prose_period(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.endswith("."):
+        return False
+    return not bool(
+        re.search(
+            r"\b(?:inc|incorporated|llc|llp|ltd|limited|corp|corporation|gmbh|"
+            r"pvt\.?\s*ltd|plc|co|jr|sr|dr|mr|ms|prof)\.\s*$",
+            stripped,
+            re.I,
+        )
+    )
+
+
+_EXP_PROSE_START_RE = re.compile(
+    r"^(?:built|developed|engineered|implemented|designed|created|migrated|"
+    r"automated|optimized|optimised|reduced|increased|improved|added|managed|"
+    r"led|worked|completed|deployed|configured|tested|maintained|refactored|"
+    r"analyzed|analysed|supported|architected|delivered|coordinated|operated)\b",
+    re.I,
+)
+
+
+def _strip_date_span(line: str) -> tuple[str, bool]:
+    _, _, span = _extract_date_range(line)
+    if not span:
+        return line.strip(), False
+    return line.replace(span, "").strip(" ,|-–—()"), True
+
+
+_EMPLOYMENT_META_TAG_RE = re.compile(
+    r"\(?(?:full[\s-]+time|part[\s-]+time|contract|fte|internship)\)?",
+    re.I,
+)
+_SENIORITY_LEVEL_SUFFIX_RE = re.compile(
+    r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X|"
+    r"junior|jr\.?|senior|sr\.?|lead|staff|principal|associate|"
+    r"L[1-9]|level\s*[1-9]|tier\s*[1-9]|[1-6])$",
+    re.I,
+)
+
+
+def _split_experience_header_segments(
+    header_text: str,
+) -> tuple[str | None, str | None, str | None, list[str]]:
+    start_date: str | None = None
+    end_date: str | None = None
+    location: str | None = None
+    non_meta_segments: list[str] = []
+    for seg in [s.strip() for s in header_text.split("|") if s.strip()]:
+        s_date, e_date, span = _extract_date_range(seg)
+        if span:
+            start_date = start_date or s_date
+            end_date = end_date or e_date
+            seg = seg.replace(span, "").strip(" ,|-–—()")
+        if not seg or _EMPLOYMENT_META_TAG_RE.fullmatch(seg):
+            continue
+        if _looks_like_location(seg):
+            location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
+            continue
+        non_meta_segments.append(seg)
+    return start_date, end_date, location, non_meta_segments
+
+
+def _has_complete_role_company_header(line: str) -> bool:
+    """Return True when a header line already carries both role/company and a date range."""
+    without_date, has_date = _strip_date_span(line)
+    if not has_date or not without_date:
+        return False
+    _, _, _, non_meta_segments = _split_experience_header_segments(line)
+    if "|" in line:
+        if len(non_meta_segments) >= 2:
+            return True
+        if len(non_meta_segments) == 1:
+            without_date = non_meta_segments[0]
+        else:
+            return False
+    if re.search(r"\s+at\s+", without_date, re.I):
+        return True
+    if re.search(r"\s+[-–—]\s+", without_date):
+        dash_parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", without_date) if p.strip()]
+        if len(dash_parts) >= 2 and not _SENIORITY_LEVEL_SUFFIX_RE.fullmatch(dash_parts[-1]):
+            return True
+    if ", " in without_date:
+        left, right = without_date.split(", ", 1)
+        if _EXPERIENCE_ROLE_WORDS_RE.search(left.strip()) and not _looks_like_location(
+            right.strip()
+        ):
+            return True
+    return False
+
+
+def _looks_like_explicit_experience_header_line(line: str) -> bool:
+    """Return True only when line has structural evidence of a role/company header."""
+    if not line or _ends_with_prose_period(line) or _is_date_only_line(line):
+        return False
+    without_date, has_date = _strip_date_span(line)
+    if not without_date:
+        return False
+    if "|" in without_date:
+        return len(without_date.split()) <= 12
+    # Action-verb narrative prose must not become a header even if it contains role keywords.
+    if _EXP_PROSE_START_RE.match(without_date) or (
+        has_date
+        and re.search(
+            r"\b(?:from|during|since|until|through|between|across|while)\s*$",
+            without_date,
+            re.I,
+        )
+    ):
+        return False
+    if re.search(r"\s+[-–—]\s+", without_date):
+        left = re.split(r"\s+[-–—]\s+", without_date, maxsplit=1)[0].strip()
+        return len(left.split()) <= 6
+    if re.search(r"\s+at\s+", without_date, re.I):
+        left = re.split(r"\s+at\s+", without_date, maxsplit=1, flags=re.I)[0].strip()
+        return len(without_date.split()) <= 8 and (
+            has_date or bool(_EXPERIENCE_ROLE_WORDS_RE.search(left))
+        )
+    if (
+        has_date
+        and ", " in without_date
+        and len(without_date.split()) <= 8
+        and not _HEADER_PROSE_CLAUSE_RE.search(without_date)
+    ):
+        left = without_date.split(", ", 1)[0].strip()
+        return bool(_EXPERIENCE_ROLE_WORDS_RE.search(left))
+    return False
+
+
 def _split_experience_blocks(content: str) -> list[list[str]]:
     blocks: list[list[str]] = []
     current: list[str] = []
@@ -903,41 +1159,106 @@ def _split_experience_blocks(content: str) -> list[list[str]]:
                 current = []
             continue
 
-        next_in_block = ""
+        upcoming_non_blank: list[str] = []
         for upcoming in raw_lines[idx + 1 :]:
             u = upcoming.strip()
             if not u:
                 break
-            next_in_block = u
-            break
+            upcoming_non_blank.append(u)
+            if len(upcoming_non_blank) >= 2:
+                break
+        next_in_block = upcoming_non_blank[0] if upcoming_non_blank else ""
+        second_in_block = upcoming_non_blank[1] if len(upcoming_non_blank) > 1 else ""
+
+        if current and _is_date_only_line(line):
+            current.append(line)
+            continue
 
         has_bullets = any(_is_bullet_line(item) for item in current)
+        has_dates = any(_has_date_range(item) for item in current)
+        has_prose_body = any(
+            (_ends_with_prose_period(item) or len(item.split()) > 8)
+            and not _is_date_only_line(item)
+            for item in current[1:]
+        )
+        line_is_explicit_header = _looks_like_explicit_experience_header_line(line)
+        single_line_dated_header = bool(
+            len(current) == 1
+            and has_dates
+            and line_is_explicit_header
+        )
+        has_entry_body = (
+            has_bullets
+            or has_prose_body
+            or (has_dates and len(current) >= 2)
+            or single_line_dated_header
+        )
+
         bullet_is_header = bool(
-            _is_bullet_line(line) and current and "|" in line and DATE_RANGE_RE.search(line)
+            _is_bullet_line(line) and current and "|" in line and _has_date_range(line)
         )
         two_line_header = bool(
             next_in_block
             and not _is_bullet_line(next_in_block)
-            and not line.endswith(".")
+            and not _ends_with_prose_period(line)
+            and not _EXP_PROSE_START_RE.match(line)
+            and not _HEADER_PROSE_CLAUSE_RE.search(line)
+            and not _LOCATION_PROSE_PREFIX_RE.match(line)
             and len(line.split()) <= 8
             and (
-                "|" in next_in_block
-                or bool(re.search(r"\s+[-–—]\s+", next_in_block))
-                or bool(DATE_RANGE_RE.search(next_in_block))
+                (
+                    "|" in next_in_block
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                )
+                or (
+                    bool(re.search(r"\s+[-–—]\s+", next_in_block))
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                )
+                or (
+                    _has_date_range(next_in_block)
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                    and len(next_in_block.split()) <= 8
+                )
+                or (
+                    bool(second_in_block)
+                    and _has_date_range(second_in_block)
+                    and not _ends_with_prose_period(second_in_block)
+                    and not _EXP_PROSE_START_RE.match(second_in_block)
+                    and len(second_in_block.split()) <= 8
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                    and len(next_in_block.split()) <= 8
+                )
+            )
+        )
+        short_role_header = bool(
+            not _ends_with_prose_period(line)
+            and not _EXP_PROSE_START_RE.match(line)
+            and not _HEADER_PROSE_CLAUSE_RE.search(line)
+            and not _LOCATION_PROSE_PREFIX_RE.match(line)
+            and len(line.split()) <= 8
+            and _EXPERIENCE_ROLE_WORDS_RE.search(line)
+            and (
+                two_line_header
+                or (
+                    bool(next_in_block)
+                    and not _is_bullet_line(next_in_block)
+                    and not _ends_with_prose_period(next_in_block)
+                    and len(next_in_block.split()) <= 8
+                )
             )
         )
         is_new_header = bullet_is_header or (
             not _is_bullet_line(line)
             and current
-            and has_bullets
+            and has_entry_body
             and (
-                "|" in line
-                or " - " in line
-                or " — " in line
-                or " – " in line
-                or bool(re.search(r"\s+at\s+", line, re.I))
-                or bool(DATE_RANGE_RE.search(line))
+                line_is_explicit_header
                 or two_line_header
+                or short_role_header
             )
         )
         if is_new_header:
@@ -968,13 +1289,28 @@ def _extract_experience(
                 elif not header_lines or (
                     not bullets
                     and len(header_lines) == 1
+                    and not _EXP_PROSE_START_RE.match(line)
                     and (
-                        DATE_RANGE_RE.search(line)
+                        _is_date_only_line(line)
                         or "|" in line
                         or _looks_like_location(line)
-                        or len(line.split()) <= 8
+                        or (
+                            not _has_complete_role_company_header(header_lines[0])
+                            and len(line.split()) <= 8
+                            and not _HEADER_PROSE_CLAUSE_RE.search(line)
+                        )
                     )
-                    and not line.endswith(".")
+                    and not _ends_with_prose_period(line)
+                ) or (
+                    not bullets
+                    and 2 <= len(header_lines) <= 3
+                    and not _EXP_PROSE_START_RE.match(line)
+                    and (
+                        _is_date_only_line(line)
+                        or "|" in line
+                        or _looks_like_location(line)
+                    )
+                    and not _ends_with_prose_period(line)
                 ):
                     header_lines.append(line)
                 else:
@@ -1003,31 +1339,11 @@ def _extract_experience(
             elif not force_internship:
                 employment_type = "full_time"
 
-            start_date: str | None = None
-            end_date: str | None = None
-            location: str | None = None
+            start_date, end_date, location, non_meta_segments = _split_experience_header_segments(
+                header_text
+            )
             role: str | None = None
             company: str = ""
-
-            non_meta_segments: list[str] = []
-            for seg in [s.strip() for s in header_text.split("|") if s.strip()]:
-                s_date, e_date, span = _extract_date_range(seg)
-                if span:
-                    start_date = start_date or s_date
-                    end_date = end_date or e_date
-                    seg = seg.replace(span, "").strip(" ,|-–—()")
-                if not seg:
-                    continue
-                if re.fullmatch(
-                    r"\(?(?:full[\s-]+time|part[\s-]+time|contract|fte|internship)\)?",
-                    seg,
-                    re.I,
-                ):
-                    continue
-                if _looks_like_location(seg):
-                    location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
-                    continue
-                non_meta_segments.append(seg)
 
             primary = non_meta_segments[0] if non_meta_segments else block[0]
             if len(non_meta_segments) >= 2:
@@ -1039,8 +1355,14 @@ def _extract_experience(
                             location = extra_seg
                             break
             elif re.search(r"\s+[-–—]\s+", primary):
-                left, right = re.split(r"\s+[-–—]\s+", primary, maxsplit=1)
-                role, company = left.strip(), right.strip()
+                dash_parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", primary) if p.strip()]
+                if len(dash_parts) >= 2 and not _SENIORITY_LEVEL_SUFFIX_RE.fullmatch(
+                    dash_parts[-1]
+                ):
+                    company = dash_parts[-1]
+                    role = " - ".join(dash_parts[:-1]).strip()
+                else:
+                    company = primary
             elif re.search(r"\s+at\s+", primary, re.I):
                 left, right = re.split(r"\s+at\s+", primary, maxsplit=1, flags=re.I)
                 role, company = left.strip(), right.strip()
@@ -1247,17 +1569,27 @@ def _extract_certifications(sections: list[ResumeSection]) -> list[Certification
                     name = by_match.group(1).strip(" ,|-–—")
                     issuer = issuer or by_match.group(2).strip(" ,|-–—")
                 elif dash_match := re.match(r"^(.+?)\s+[-–—]\s+(.+)$", name):
+                    left_side = dash_match.group(1).strip()
                     right = dash_match.group(2).strip()
-                    if right.lower() not in _CERT_TIER_WORDS and not any(
-                        right.lower().endswith(tier) for tier in _CERT_TIER_WORDS
-                    ):
-                        name = dash_match.group(1).strip()
+                    right_tier_check = re.sub(r"\s*\([^)]*\)\s*$", "", right).strip().lower()
+                    is_tier_or_score = bool(
+                        right_tier_check in _CERT_TIER_WORDS
+                        or any(right_tier_check.endswith(tier) for tier in _CERT_TIER_WORDS)
+                        or re.search(r"\b\d{1,3}%\b", right)
+                    )
+                    is_vendor_track = bool(
+                        _KNOWN_VENDOR_PREFIX_RE.match(left_side)
+                        and not _EXPLICIT_CERT_ISSUER_RE.search(right)
+                    )
+                    if not is_tier_or_score and not is_vendor_track:
+                        name = left_side
                         issuer = issuer or right
                 elif paren_issuer := re.match(r"^(.+?)\s*\(([^)]+)\)\s*$", name):
                     candidate_issuer = paren_issuer.group(2).strip()
                     if (
                         candidate_issuer.lower() not in _CERT_TIER_WORDS
                         and not _CERT_EXAM_CODE_RE.fullmatch(candidate_issuer)
+                        and not re.search(r"\b\d{1,3}%\b", candidate_issuer)
                     ):
                         name = paren_issuer.group(1).strip()
                         issuer = issuer or candidate_issuer

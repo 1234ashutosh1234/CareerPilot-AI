@@ -1155,7 +1155,9 @@ describe('CareerPilot AI Frontend', () => {
       return Promise.resolve(new Response('{}', { status: 404 }));
     });
 
-    const queryClient = new QueryClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
     const { container } = render(
       <QueryClientProvider client={queryClient}>
         <ProfileEditor profile={richProfile} />
@@ -1167,51 +1169,65 @@ describe('CareerPilot AI Frontend', () => {
     expect(ids.length).toBeGreaterThan(15);
     expect(new Set(ids).size).toBe(ids.length);
 
+    const getControlByLabel = (labelText: string) => {
+      const labelEl = Array.from(container.querySelectorAll('label')).find(
+        (el) => el.textContent?.trim() === labelText,
+      );
+      const forId = labelEl?.getAttribute('for');
+      const control = forId
+        ? container.querySelector(`[id="${forId}"]`)
+        : labelEl?.querySelector('input,select,textarea');
+      if (!control) throw new Error(`Missing control for label: ${labelText}`);
+      return control as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+    };
+
     // Edit new scalar & career preference fields
-    fireEvent.change(screen.getByLabelText('Headline'), {
+    fireEvent.change(getControlByLabel('Headline'), {
       target: { value: 'Principal Distributed Systems Engineer' },
     });
-    fireEvent.change(screen.getByLabelText('Portfolio / Website'), {
+    fireEvent.change(getControlByLabel('Portfolio / Website'), {
       target: { value: 'https://priya-systems.dev' },
     });
-    fireEvent.change(screen.getByLabelText('Remote Preference'), {
+    fireEvent.change(getControlByLabel('Remote Preference'), {
       target: { value: 'remote' },
     });
-    fireEvent.change(screen.getByLabelText('Target Roles (comma-separated)'), {
+    fireEvent.change(getControlByLabel('Target Roles (comma-separated)'), {
       target: { value: 'Principal Engineer, Staff Backend Engineer' },
     });
-    fireEvent.change(screen.getByLabelText('Minimum Desired Salary'), {
+    fireEvent.change(getControlByLabel('Minimum Desired Salary'), {
       target: { value: '180000' },
     });
-    fireEvent.change(screen.getByLabelText('Salary Currency'), {
+    fireEvent.change(getControlByLabel('Salary Currency'), {
       target: { value: 'eur' },
     });
 
     // Remove the FIRST education item (NIT) and ensure Stanford remains intact (stable keys)
-    const removeEduButtons = screen.getAllByRole('button', { name: 'Remove education entry' });
+    const removeEduButtons = container.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="Remove education entry"]',
+    );
     expect(removeEduButtons).toHaveLength(2);
     fireEvent.click(removeEduButtons[0]);
     expect(screen.queryByDisplayValue('NIT')).not.toBeInTheDocument();
     expect(screen.getByDisplayValue('Stanford')).toBeInTheDocument();
 
     // Add a new certification and fill it
-    fireEvent.click(screen.getByRole('button', { name: 'Add Certification' }));
+    fireEvent.click(screen.getByText('Add Certification'));
     const certNameInputs = screen.getAllByLabelText('Certification Name');
     fireEvent.change(certNameInputs[1], { target: { value: 'CKA' } });
 
     // Edit project link and bullets
-    fireEvent.change(screen.getByLabelText('Project Link'), {
+    fireEvent.change(getControlByLabel('Project Link'), {
       target: { value: 'https://github.com/priya/careerpilot' },
     });
-    fireEvent.change(screen.getByLabelText('Project Bullets (one per line)'), {
+    fireEvent.change(getControlByLabel('Project Bullets (one per line)'), {
       target: { value: 'Parsed PDF/DOCX cleanly\n\nIndexed chunks in pgvector' },
     });
 
-    fireEvent.click(screen.getAllByRole('button', { name: /save profile/i })[0]);
+    const saveButtons = container.querySelectorAll<HTMLButtonElement>('button[type="submit"]');
+    expect(saveButtons.length).toBeGreaterThan(0);
+    fireEvent.click(saveButtons[0]);
 
-    await waitFor(() => {
-      expect(screen.getByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
-    });
+    expect(await screen.findByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
 
     expect(capturedPayloads).toHaveLength(1);
     const saved = capturedPayloads[0];
