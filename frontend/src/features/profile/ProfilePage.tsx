@@ -9,6 +9,22 @@ export function ProfilePage() {
     queryFn: apiClient.getProfile,
   });
 
+  const resumesQuery = useQuery({
+    queryKey: ['resumes'],
+    queryFn: apiClient.listResumes,
+    retry: false,
+  });
+
+  const currentResume =
+    resumesQuery.data?.find((r) => r.is_current) ?? resumesQuery.data?.[0] ?? null;
+
+  const resumeDetailQuery = useQuery({
+    queryKey: ['resume-detail', currentResume?.id],
+    queryFn: () => apiClient.getResume(currentResume!.id),
+    enabled: Boolean(currentResume?.id),
+    retry: false,
+  });
+
   if (profileQuery.isLoading) {
     return (
       <div className="mx-auto max-w-5xl">
@@ -31,7 +47,12 @@ export function ProfilePage() {
 
   return (
     <div className="mx-auto max-w-5xl">
-      <ProfileEditor profile={profileQuery.data} />
+      <ProfileEditor
+        profile={profileQuery.data}
+        leadership={resumeDetailQuery.data?.parsed_data?.leadership}
+        leadershipSourceFilename={currentResume?.original_filename}
+        leadershipSourceVersion={currentResume?.version_number}
+      />
     </div>
   );
 }

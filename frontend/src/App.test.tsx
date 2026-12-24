@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
 import { ProfileEditor } from './features/profile/ProfileEditor';
+import { ProfilePage } from './features/profile/ProfilePage';
 import { ResumesPage } from './features/resumes/ResumesPage';
 import {
   AUTH_SESSION_EPOCH_KEY,
@@ -230,6 +231,254 @@ describe('CareerPilot AI Frontend', () => {
     expect(sentBody.experience[1].employment_type).toBe('internship');
     expect(sentBody.internship_experience[0].is_internship).toBe(false);
     expect(sentBody.internship_experience[0].employment_type).toBe('full_time');
+  });
+
+  it('displays Leadership separately in ProfileEditor without mixing into certifications or achievements', () => {
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfileEditor
+          profile={mockProfile}
+          leadership={[
+            {
+              role: 'Student Ambassador',
+              organization: 'Technology Community',
+              dates: '2024 - 2025',
+              description: 'Led peer workshops',
+              bullets: ['Organized 4 campus sessions'],
+            },
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText('Leadership & Positions of Responsibility')).toBeInTheDocument();
+    expect(screen.getByText('Student Ambassador')).toBeInTheDocument();
+    expect(screen.getByText('Technology Community')).toBeInTheDocument();
+    expect(screen.getByText('Organized 4 campus sessions')).toBeInTheDocument();
+    expect(screen.getByText(/Read-Only · Resume Snapshot/i)).toBeInTheDocument();
+    expect(screen.getByText(/Stored per resume version in Resume\.parsed_data/i)).toBeInTheDocument();
+    // Leadership card sits outside the editable Save profile form boundary.
+    const saveButton = screen.getAllByRole('button', { name: /save profile/i })[0];
+    const formEl = saveButton.closest('form');
+    expect(formEl).not.toBeNull();
+    expect(formEl).not.toContainElement(screen.getByText('Leadership & Positions of Responsibility'));
+    expect(screen.queryByDisplayValue('Student Ambassador')).not.toBeInTheDocument();
+  });
+
+  it('renders leadership snapshot on ProfilePage from active resume while handling legacy responses without leadership', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/profile')) {
+        return Promise.resolve(
+          new Response(JSON.stringify(mockProfile), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      if (url.endsWith('/api/v1/resumes')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 'res-lead-1',
+                title: 'Current Resume',
+                original_filename: 'candidate_v2.pdf',
+                mime_type: 'application/pdf',
+                file_size_bytes: 20480,
+                version_number: 2,
+                is_current: true,
+                is_primary: true,
+                parent_resume_id: null,
+                parse_status: 'completed',
+                ocr_required: false,
+                extraction_warnings: [],
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/resumes/res-lead-1')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'res-lead-1',
+              title: 'Current Resume',
+              original_filename: 'candidate_v2.pdf',
+              mime_type: 'application/pdf',
+              file_size_bytes: 20480,
+              version_number: 2,
+              is_current: true,
+              is_primary: true,
+              parent_resume_id: null,
+              parse_status: 'completed',
+              ocr_required: false,
+              extraction_warnings: [],
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              parsed_data: {
+                candidate_name: 'Priya Sharma',
+                contact_details: mockProfile.contact_details,
+                headline: null,
+                summary: null,
+                education: mockProfile.education,
+                graduation_year: 2025,
+                cgpa: '9.1/10',
+                programming_languages: ['Python'],
+                frameworks: [],
+                databases: [],
+                ai_ml_skills: [],
+                internship_experience: [],
+                experience: [],
+                projects: [],
+                certifications: [],
+                achievements: [],
+                leadership: [
+                  {
+                    role: 'Training and Placement Coordinator',
+                    organization: 'North Valley College',
+                    dates: '2024 - 2025',
+                    description: 'Campus placement coordination',
+                    bullets: ['Coordinated campus recruitment drives.'],
+                  },
+                ],
+                extraction_provider: 'heuristic',
+                warnings: [],
+              },
+              chunks: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfilePage />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('Leadership & Positions of Responsibility')).toBeInTheDocument();
+    expect(screen.getByText('Training and Placement Coordinator')).toBeInTheDocument();
+    expect(screen.getByText('Coordinated campus recruitment drives.')).toBeInTheDocument();
+    expect(screen.getByText('Read-Only · Resume v2')).toBeInTheDocument();
+  });
+
+  it('displays leadership role, organization, dates, description, and bullets in ResumesPage extracted preview', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/resumes')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: 'res-lead-2',
+                title: 'Resume v3',
+                original_filename: 'resume_v3.pdf',
+                mime_type: 'application/pdf',
+                file_size_bytes: 18000,
+                version_number: 3,
+                is_current: true,
+                is_primary: true,
+                parent_resume_id: null,
+                parse_status: 'completed',
+                ocr_required: false,
+                extraction_warnings: [],
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.endsWith('/api/v1/resumes/res-lead-2')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'res-lead-2',
+              title: 'Resume v3',
+              original_filename: 'resume_v3.pdf',
+              mime_type: 'application/pdf',
+              file_size_bytes: 18000,
+              version_number: 3,
+              is_current: true,
+              is_primary: true,
+              parent_resume_id: null,
+              parse_status: 'completed',
+              ocr_required: false,
+              extraction_warnings: [],
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              parsed_data: {
+                candidate_name: 'Priya Sharma',
+                contact_details: mockProfile.contact_details,
+                headline: null,
+                summary: null,
+                education: mockProfile.education,
+                graduation_year: 2025,
+                cgpa: '9.1/10',
+                programming_languages: ['Python'],
+                frameworks: [],
+                databases: [],
+                ai_ml_skills: [],
+                internship_experience: [],
+                experience: [],
+                projects: [],
+                certifications: [],
+                achievements: [],
+                leadership: [
+                  {
+                    role: 'Technical Club President',
+                    organization: 'Developer Guild',
+                    dates: 'Aug 2024 - May 2025',
+                    description: 'Mentored student builders',
+                    bullets: ['Hosted 6 backend architecture workshops'],
+                  },
+                ],
+                extraction_provider: 'heuristic',
+                warnings: [],
+              },
+              chunks: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(mockProfile), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    });
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ResumesPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(/Leadership & Positions of Responsibility \(1\)/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('Technical Club President').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Developer Guild').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Aug 2024 - May 2025').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Mentored student builders').length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getAllByText('Hosted 6 backend architecture workshops').length,
+    ).toBeGreaterThanOrEqual(1);
   });
 
   it('renders ResumesPage dropzone, version history, and extracted preview', async () => {
@@ -1199,5 +1448,130 @@ describe('CareerPilot AI Frontend', () => {
 
     tab1.configureRefreshLockForTests();
     tab2.configureRefreshLockForTests();
+  });
+
+  it('preserves resume sync_source on untouched rows and marks edited extracted rows as manual_override', async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/profile') && init?.method === 'PUT') {
+        savedPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Promise.resolve(
+          new Response(JSON.stringify({ ...mockProfile, ...savedPayload }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const extractedProfile: CandidateProfile = {
+      ...mockProfile,
+      experience: [
+        {
+          company: 'Acme Labs',
+          role: 'Backend Engineer',
+          start_date: '2024-01',
+          end_date: '2024-12',
+          location: 'Remote',
+          is_internship: false,
+          employment_type: 'full_time',
+          description: null,
+          bullets: ['Built APIs'],
+          source_resume_id: 'resume-1',
+          source_resume_version: 1,
+          evidence_text: 'Backend Engineer, Acme Labs',
+          source_section: 'EXPERIENCE',
+          sync_source: 'resume',
+        },
+        {
+          company: 'Beta Corp',
+          role: 'Junior Developer',
+          start_date: '2023-06',
+          end_date: '2023-12',
+          location: 'Remote',
+          is_internship: false,
+          employment_type: 'full_time',
+          description: null,
+          bullets: ['Wrote tests'],
+          source_resume_id: 'resume-1',
+          source_resume_version: 1,
+          evidence_text: 'Junior Developer, Beta Corp',
+          source_section: 'EXPERIENCE',
+          sync_source: 'resume',
+        },
+      ],
+    };
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfileEditor profile={extractedProfile} />
+      </QueryClientProvider>,
+    );
+
+    const roleInput = screen.getByDisplayValue('Backend Engineer');
+    fireEvent.change(roleInput, { target: { value: 'Senior Backend Engineer' } });
+    fireEvent.click(screen.getAllByRole('button', { name: /save profile/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
+    });
+
+    expect(savedPayload).not.toBeNull();
+    const savedExp = (savedPayload as unknown as { experience: Array<Record<string, unknown>> })
+      .experience;
+    expect(savedExp).toHaveLength(2);
+    expect(savedExp[0].sync_source).toBe('manual_override');
+    expect(savedExp[0].source_resume_id).toBe('resume-1');
+    expect(savedExp[0].role).toBe('Senior Backend Engineer');
+    expect(savedExp[1].sync_source).toBe('resume');
+  });
+
+  it('confirms individual resume skills in ProfileEditor without flipping untouched skills', async () => {
+    let savedPayload: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/profile') && init?.method === 'PUT') {
+        savedPayload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Promise.resolve(
+          new Response(JSON.stringify({ ...mockProfile, ...savedPayload }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 404 }));
+    });
+
+    const profileWithSkillProv: CandidateProfile = {
+      ...mockProfile,
+      programming_languages: ['Python', 'Java'],
+      skill_provenance: {
+        programming_languages: { python: 'resume', java: 'resume' },
+      },
+    };
+
+    const queryClient = new QueryClient();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfileEditor profile={profileWithSkillProv} />
+      </QueryClientProvider>,
+    );
+
+    const pythonConfirmBtn = screen.getByRole('button', { name: /Python\s+Confirm/i });
+    fireEvent.click(pythonConfirmBtn);
+    fireEvent.click(screen.getAllByRole('button', { name: /save profile/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText('Profile saved to PostgreSQL.')).toBeInTheDocument();
+    });
+
+    const savedProv = (
+      savedPayload as unknown as { skill_provenance: Record<string, Record<string, string>> }
+    ).skill_provenance;
+    expect(savedProv.programming_languages.python).toBe('user_confirmed');
+    expect(savedProv.programming_languages.java).toBe('resume');
   });
 });

@@ -74,6 +74,10 @@ export interface EducationItem {
   location?: string | null;
   evidence_text?: string | null;
   source_section?: string | null;
+  origin_key?: string | null;
+  source_resume_id?: string | null;
+  source_resume_version?: number | null;
+  sync_source?: string | null;
 }
 
 export interface ExperienceItem {
@@ -88,6 +92,10 @@ export interface ExperienceItem {
   bullets: string[];
   evidence_text?: string | null;
   source_section?: string | null;
+  origin_key?: string | null;
+  source_resume_id?: string | null;
+  source_resume_version?: number | null;
+  sync_source?: string | null;
 }
 
 export interface ProjectItem {
@@ -99,6 +107,10 @@ export interface ProjectItem {
   bullets: string[];
   evidence_text?: string | null;
   source_section?: string | null;
+  origin_key?: string | null;
+  source_resume_id?: string | null;
+  source_resume_version?: number | null;
+  sync_source?: string | null;
 }
 
 export interface CertificationItem {
@@ -107,6 +119,10 @@ export interface CertificationItem {
   year: string | null;
   evidence_text?: string | null;
   source_section?: string | null;
+  origin_key?: string | null;
+  source_resume_id?: string | null;
+  source_resume_version?: number | null;
+  sync_source?: string | null;
 }
 
 export interface AchievementItem {
@@ -114,6 +130,10 @@ export interface AchievementItem {
   description: string | null;
   evidence_text?: string | null;
   source_section?: string | null;
+  origin_key?: string | null;
+  source_resume_id?: string | null;
+  source_resume_version?: number | null;
+  sync_source?: string | null;
 }
 
 export interface LeadershipItem {
@@ -199,6 +219,7 @@ export interface CandidateProfile {
   frameworks: string[];
   databases: string[];
   ai_ml_skills: string[];
+  skill_provenance?: Record<string, Record<string, string>>;
   experience: ExperienceItem[];
   internship_experience: ExperienceItem[];
   projects: ProjectItem[];
@@ -213,7 +234,9 @@ export interface CandidateProfile {
 
 export type CandidateProfileUpdate = Partial<
   Omit<CandidateProfile, 'id' | 'user_id' | 'updated_at'>
->;
+> & {
+  confirmed_skills?: string[] | Record<string, string[]>;
+};
 
 export interface ResumeSearchHit {
   chunk_id: string;

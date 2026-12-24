@@ -116,7 +116,9 @@ _CERTIFICATION_STRONG_RE = re.compile(
     r"\b(?:certified|certifications?|certificates?|credentials?|licenses?|licensed|"
     r"specialization|specialisation|nanodegree|bootcamp|course\s+completion|"
     r"completed\s+(?:the\s+)?course|verified\s+certificate|issued\s+by|"
-    r"credential\s+id|badge)\b",
+    r"credential\s+id|badge|"
+    r"(?:oracle|aws|azure|google\s+cloud|gcp|ai|cloud|data|security|database)"
+    r"(?:\s+ai|\s+cloud|\s+data)?\s+(?:foundations?|fundamentals?))\b",
     re.I,
 )
 _CERTIFICATION_TRAINING_RE = re.compile(
@@ -378,6 +380,244 @@ def _extract_docx_text(file_bytes: bytes) -> str:
     return full_text
 
 
+_STRONG_PROJECT_ARTIFACT_END_RE = re.compile(
+    r"\b(?:crm|erp|cms|lms|copilot|simulator|planner|tracker|analy[sz]er|"
+    r"dashboard|portal|platform|chatbot|pipeline|marketplace|scanner|scheduler|"
+    r"monitor|visuali[sz]er|recommender|classifier|summari[sz]er|workbench|"
+    r"builder|toolkit|cli|sdk|bot|app|application|engine|system|tool|suite|"
+    r"hub|grid|vault|mesh)\s*(?:\([^)]*\))?$",
+    re.I,
+)
+_EXACT_JOB_ROLE_END_RE = re.compile(
+    r"(?:\b(?:teaching|research|graduate|lab|laboratory|faculty|executive|"
+    r"personal|administrative)\s+assistant|"
+    r"\b(?:intern|internship|engineer|developer|architect|analyst|manager|"
+    r"designer|fellow|researcher|co[\s-]?founder|founder|cto|ceo|cfo|coo|vp|"
+    r"sre|programmer|technician|officer|coordinator|consultant|scientist|"
+    r"specialist|associate|trainee|director|postdoc|instructor|lecturer|"
+    r"professor|administrator|lead|leader|member\s+of\s+technical\s+staff|mts))"
+    r"\s*(?:\([^)]*\))?$",
+    re.I,
+)
+_ACADEMIC_OR_COMPANY_ASSISTANT_RE = re.compile(
+    r"\b(?:teaching|research|graduate|lab|laboratory|faculty|executive|"
+    r"personal|administrative)\s+assistant\b",
+    re.I,
+)
+_COMPANY_SUFFIX_HINT_RE = re.compile(
+    r"\b(?:inc\.?|incorporated|llc|ltd\.?|limited|corp\.?|corporation|"
+    r"gmbh|llp|pvt\.?\s*ltd\.?)\b",
+    re.I,
+)
+
+
+def _carve_embedded_projects_from_experience(sec: ResumeSection) -> list[ResumeSection]:
+    """Separate embedded project blocks from an experience section when structurally evidenced."""
+    if sec.canonical_name not in {"experience", "internships"}:
+        return [sec]
+
+    exp_role_re = re.compile(
+        r"\b(?:intern|internship|engineer|developer|architect|analyst|manager|"
+        r"(?:tech(?:nical)?|team|engineering|project|product|qa|frontend|backend|"
+        r"fullstack|full[\s-]+stack|mobile|data|ml|devops|site\s+reliability)\s+lead|"
+        r"team\s+leader|co[\s-]+lead|co[\s-]?founder|founder|cto|ceo|cfo|coo|vp|"
+        r"member\s+of\s+technical\s+staff|mts|teaching\s+assistant|"
+        r"research\s+assistant|research\s+fellow|postdoc|instructor|lecturer|professor|"
+        r"(?:product|ui/ux|ux|ui|graphic|visual)\s+designer|sre|programmer|technician|"
+        r"fellow|consultant|scientist|specialist|associate|trainee|director|officer|"
+        r"coordinator)\b",
+        re.I,
+    )
+    date_re = re.compile(
+        r"\b(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{4}|"
+        r"\d{4}[-/]\d{1,2}|(?:19|20)\d{2})\s*(?:[-–—·]+|to)\s*"
+        r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{4}|"
+        r"\d{4}[-/]\d{1,2}|(?:19|20)\d{2}|present|current|ongoing)\b",
+        re.I,
+    )
+    strong_project_line_re = re.compile(
+        r"(?:^\s*(?:focus|tech(?:nologies)?(?:\s+stack|\s+used)?|stack|tools?|built\s+with|"
+        r"github|repo(?:sitory)?|demo|live(?:\s+demo)?)\s*:|"
+        r"https?://(?:www\.)?(?:github|gitlab|bitbucket)\.\w+/)",
+        re.I,
+    )
+    dev_bullet_re = re.compile(
+        r"^\s*[•●▪▫◦\-*–—]\s+(?:built|developed|implemented|designed|created|engineered|"
+        r"architected|integrated|deployed|automated|added|trained|evaluated|parsed)\b",
+        re.I,
+    )
+    project_subheading_re = re.compile(
+        r"^(?:key|selected|featured|notable|personal|academic|technical|capstone|side)?\s*"
+        r"projects?\s*:?$",
+        re.I,
+    )
+
+    def _is_pure_date_line(text: str) -> bool:
+        stripped_dates = date_re.sub("", _BULLET_PREFIX_RE.sub("", text)).strip(" |,.-–—()")
+        return not stripped_dates
+
+    def _is_project_product_title(text: str) -> bool:
+        clean = _BULLET_PREFIX_RE.sub("", text).strip()
+        if not clean:
+            return False
+        primary = re.split(r"\s+\|\s+|\s+at\s+", clean, maxsplit=1)[0].strip()
+        if _COMPANY_SUFFIX_HINT_RE.search(primary):
+            return False
+        left_head = re.split(r"\s+[—\-]\s+|,\s+", primary, maxsplit=1)[0].strip()
+        if _EXACT_JOB_ROLE_END_RE.search(primary) or _EXACT_JOB_ROLE_END_RE.search(left_head):
+            return False
+        if _ACADEMIC_OR_COMPANY_ASSISTANT_RE.search(primary):
+            return False
+        if re.search(
+            r"\b(?:intern|internship|co[\s-]?founder|founder|cto|ceo|cfo|coo|"
+            r"member\s+of\s+technical\s+staff|director\s+of\s+\w+)\b",
+            left_head,
+            re.I,
+        ):
+            return False
+        return bool(_STRONG_PROJECT_ARTIFACT_END_RE.search(left_head))
+
+    def _line_has_employment_role(text: str) -> bool:
+        clean = _BULLET_PREFIX_RE.sub("", text).strip()
+        if not clean:
+            return False
+        primary = re.split(r"\s+\|\s+|\s+at\s+", clean, maxsplit=1)[0].strip()
+        left_head = re.split(r"\s+[—\-]\s+|,\s+", primary, maxsplit=1)[0].strip()
+        if _EXACT_JOB_ROLE_END_RE.search(primary) or _EXACT_JOB_ROLE_END_RE.search(left_head):
+            return True
+        if _is_project_product_title(clean):
+            return False
+        return bool(exp_role_re.search(clean))
+
+    # First group raw lines into candidate blank-delimited blocks, also splitting right before
+    # an explicit project subheading or unbulleted title whose upcoming lines carry
+    # project metadata (Focus:/Tech Stack:) or structured bullets after a prior completed entry.
+    raw_lines = sec.content.splitlines()
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    for idx, raw in enumerate(raw_lines):
+        line = raw.strip()
+        if not line:
+            if cur:
+                blocks.append(cur)
+                cur = []
+            continue
+        if project_subheading_re.match(line):
+            if cur:
+                blocks.append(cur)
+                cur = []
+            continue
+        next_two = [item.strip() for item in raw_lines[idx + 1 :] if item.strip()][:2]
+        next_line = next_two[0] if next_two else ""
+        cur_has_employment = any(
+            _line_has_employment_role(c) or date_re.search(c) for c in cur
+        )
+        cur_has_project_body = any(
+            strong_project_line_re.search(c) or dev_bullet_re.match(c) for c in cur[1:]
+        )
+        cur_ended_item = bool(
+            cur
+            and (
+                _BULLET_PREFIX_RE.match(cur[-1])
+                or cur[-1].endswith(".")
+                or len(cur) >= 3
+            )
+        )
+        upcoming_has_project_meta = any(strong_project_line_re.search(la) for la in next_two)
+        upcoming_is_project_follow = bool(
+            cur_has_project_body
+            and _BULLET_PREFIX_RE.match(cur[-1])
+            and not line[0].islower()
+            and not _PROSE_HEADING_REJECT_START_RE.match(line)
+            and (
+                bool(_BULLET_PREFIX_RE.match(next_line))
+                or (bool(date_re.search(next_line)) and len(next_two) >= 2)
+            )
+        )
+        if (
+            cur
+            and (cur_has_employment or cur_has_project_body)
+            and cur_ended_item
+            and not _BULLET_PREFIX_RE.match(line)
+            and not strong_project_line_re.search(line)
+            and not _line_has_employment_role(line)
+            and not _is_pure_date_line(line)
+            and not date_re.search(line)
+            and not line.endswith(".")
+            and len(line.split()) <= 12
+            and (upcoming_has_project_meta or upcoming_is_project_follow)
+        ):
+            blocks.append(cur)
+            cur = [line]
+            continue
+        cur.append(line)
+    if cur:
+        blocks.append(cur)
+
+    if not blocks:
+        return [sec]
+
+    exp_blocks: list[str] = []
+    proj_blocks: list[str] = []
+    in_project_tail = False
+
+    for block in blocks:
+        header = _BULLET_PREFIX_RE.sub("", block[0]).strip()
+        head_three = "\n".join(block[:3])
+        pre_meta_lines = []
+        for ln in block[:3]:
+            if strong_project_line_re.search(ln) or _BULLET_PREFIX_RE.match(ln):
+                break
+            pre_meta_lines.append(ln)
+        non_date_pre_meta = [ln for ln in pre_meta_lines if not _is_pure_date_line(ln)]
+        has_role_in_header = bool(
+            any(_line_has_employment_role(ln) for ln in non_date_pre_meta[:2])
+        )
+        company_header_cue = bool(
+            any(_COMPANY_SUFFIX_HINT_RE.search(ln) for ln in non_date_pre_meta[:2])
+        )
+        has_date_in_header = bool(date_re.search(head_three))
+        has_strong_proj = (
+            any(strong_project_line_re.search(ln) for ln in block[1:])
+            or bool(strong_project_line_re.search(header))
+            or _is_project_product_title(header)
+        )
+        has_emp_cue = (
+            has_role_in_header
+            or company_header_cue
+            or (has_date_in_header and not has_strong_proj)
+        )
+        has_dev_bullets = any(dev_bullet_re.match(ln) for ln in block[1:])
+
+        if not has_emp_cue and (has_strong_proj or (in_project_tail and has_dev_bullets)):
+            proj_blocks.append("\n".join(block))
+            in_project_tail = True
+        else:
+            exp_blocks.append("\n".join(block))
+            in_project_tail = False
+
+    if not proj_blocks:
+        return [sec]
+
+    result: list[ResumeSection] = []
+    if exp_blocks:
+        result.append(
+            ResumeSection(
+                canonical_name=sec.canonical_name,
+                original_heading=sec.original_heading,
+                content="\n\n".join(exp_blocks).strip(),
+            )
+        )
+    result.append(
+        ResumeSection(
+            canonical_name="projects",
+            original_heading=sec.original_heading,
+            content="\n\n".join(proj_blocks).strip(),
+        )
+    )
+    return result
+
+
 def split_into_sections(raw_text: str) -> list[ResumeSection]:
     """Segment extracted resume text into canonical sections while preserving boundaries."""
     sections: list[ResumeSection] = []
@@ -390,21 +630,19 @@ def split_into_sections(raw_text: str) -> list[ResumeSection]:
         if not content:
             return
         if len(current_categories) == 1:
-            sections.append(
-                ResumeSection(
-                    canonical_name=current_categories[0],
-                    original_heading=current_heading,
-                    content=content,
-                )
-            )
-            return
-        sections.extend(
-            _split_combined_section(
+            sec = ResumeSection(
+                canonical_name=current_categories[0],
                 original_heading=current_heading,
-                categories=current_categories,
-                lines=buffer,
+                content=content,
             )
-        )
+            sections.extend(_carve_embedded_projects_from_experience(sec))
+            return
+        for split_sec in _split_combined_section(
+            original_heading=current_heading,
+            categories=current_categories,
+            lines=buffer,
+        ):
+            sections.extend(_carve_embedded_projects_from_experience(split_sec))
 
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
@@ -430,11 +668,62 @@ def _clean_heading_text(line: str) -> str:
     return line.strip().lstrip("#*").rstrip(":").rstrip("*").strip()
 
 
+_PROSE_HEADING_REJECT_START_RE = re.compile(
+    r"^(?:built|building|developed|developing|implemented|implementing|designed|"
+    r"designing|created|creating|engineered|architected|managed|led|worked|"
+    r"delivered|delivering|completed|completing|supported|supporting|contributed|"
+    r"contributing|maintained|maintaining|assisted|organized|organised|"
+    r"participated|collaborated|launched|published|served|scaled|secured|"
+    r"monitored|orchestrated|streamlined|achieved|earned|received|writing|running|"
+    r"deploying|testing|automating|improving|integrating|migrating|refactoring|"
+    r"focused|strong|proficient|experienced|passionate|"
+    r"seeking|familiar|knowledge|using|including|applying|several|multiple|"
+    r"various|many|some|all|these|those|this|that|the|a|an|my|our)\b",
+    re.I,
+)
+_PROSE_CLAUSE_WORDS_RE = re.compile(
+    r"(?:(?<![\-/])\b(?:is|are|was|were|be|been|have|has|had|that|which|where|when|while|"
+    r"because|into|from|across|through|various|several|such\s+as|for|with|to|about|"
+    r"after|before|during|since|under|over|between|among|against|towards)\b(?![\-/]))",
+    re.I,
+)
+_DESCRIPTIVE_SECTION_SUFFIXES: list[tuple[str, re.Pattern[str]]] = [
+    ("internships", re.compile(r"\binternships?(?:\s+experience)?$", re.I)),
+    ("projects", re.compile(r"\b(?:projects|project\s+work)$", re.I)),
+    ("skills", re.compile(r"\b(?:skills|competencies|technologies|tools)$", re.I)),
+    ("certifications", re.compile(r"\bcertifications?$", re.I)),
+    ("achievements", re.compile(r"\b(?:achievements?|awards?)$", re.I)),
+    (
+        "leadership",
+        re.compile(r"\b(?:leadership(?:\s+experience)?|positions?\s+of\s+responsibility)$", re.I),
+    ),
+    ("experience", re.compile(r"\b(?:work\s+|professional\s+)?experience$", re.I)),
+    ("education", re.compile(r"\b(?:education|academic\s+details)$", re.I)),
+    ("summary", re.compile(r"\b(?:professional\s+|career\s+|executive\s+)?summary$", re.I)),
+]
+
+
 def _match_single_section(candidate: str) -> str | None:
     if not candidate or len(candidate) > 65 or len(candidate.split()) > 6:
         return None
     for canonical, pattern in SECTION_PATTERNS:
         if pattern.match(candidate):
+            return canonical
+    return None
+
+
+def _match_prefixed_single_section(candidate: str) -> str | None:
+    words = candidate.split()
+    if not candidate or len(candidate) > 85 or not (2 <= len(words) <= 8):
+        return None
+    if ";" in candidate or candidate.count(",") > 1:
+        return None
+    if re.search(r"\b(?:19|20)\d{2}\b", candidate):
+        return None
+    if _PROSE_HEADING_REJECT_START_RE.match(candidate) or _PROSE_CLAUSE_WORDS_RE.search(candidate):
+        return None
+    for canonical, suffix_pattern in _DESCRIPTIVE_SECTION_SUFFIXES:
+        if suffix_pattern.search(candidate):
             return canonical
     return None
 
@@ -455,18 +744,24 @@ def _match_section_heading(line: str) -> list[str] | None:
         return [single]
 
     parts = [part.strip() for part in _HEADING_SPLIT_RE.split(candidate) if part.strip()]
-    if len(parts) < 2:
-        return None
+    if len(parts) >= 2:
+        matched_categories: list[str] = []
+        all_matched = True
+        for part in parts:
+            part_canonical = _match_single_section(part) or _match_prefixed_single_section(part)
+            if part_canonical is None:
+                all_matched = False
+                break
+            if part_canonical not in matched_categories:
+                matched_categories.append(part_canonical)
+        if all_matched and matched_categories:
+            return matched_categories
 
-    matched_categories: list[str] = []
-    for part in parts:
-        part_canonical = _match_single_section(part)
-        if part_canonical is None:
-            return None
-        if part_canonical not in matched_categories:
-            matched_categories.append(part_canonical)
+    prefixed = _match_prefixed_single_section(candidate)
+    if prefixed is not None:
+        return [prefixed]
 
-    return matched_categories if matched_categories else None
+    return None
 
 
 def _classify_combined_entry(entry_text: str, categories: list[str]) -> str | None:
@@ -544,7 +839,7 @@ def _classify_combined_entry(entry_text: str, categories: list[str]) -> str | No
 _PROJECT_NUMBERED_PREFIX_RE = re.compile(r"^\s*(?:\d+[.)]|\[\d+\])\s+(?=\S)")
 _PROJECT_NUMBERED_RE = re.compile(r"^\s*(?:\d+[.)]|\[\d+\])\s+\S+")
 _PROJECT_META_LABEL_RE = re.compile(
-    r"^(?:tech(?:nologies)?(?:\s+stack|\s+used)?|stack|tools?|built\s+with|"
+    r"^(?:focus|tech(?:nologies)?(?:\s+stack|\s+used)?|stack|tools?|built\s+with|"
     r"links?|urls?|github|repo(?:sitory)?|demo|live(?:\s+demo)?|"
     r"dates?|duration|timeline|description|overview|summary)\s*:",
     re.I,
@@ -629,6 +924,8 @@ def split_project_blocks(content: str) -> list[list[str]]:
         return indent >= 2 and bool(_BULLET_PREFIX_RE.match(stripped))
 
     def _has_project_body(lines: list[str]) -> bool:
+        if len(lines) >= 3 and any(_PROJECT_DATE_ONLY_RE.match(item) for item in lines[1:]):
+            return True
         return any(
             _BULLET_PREFIX_RE.match(item)
             or _PROJECT_META_LABEL_RE.match(item)
@@ -808,6 +1105,110 @@ def split_project_blocks(content: str) -> list[list[str]]:
     return blocks
 
 
+_KNOWN_BARE_ISSUER_RE = re.compile(
+    r"^(?:coursera|udemy|edx|deeplearning\.ai|nptel|udacity|pluralsight|"
+    r"datacamp|linkedin\s+learning|microsoft(?:\s+learn)?|amazon\s+web\s+services|aws|"
+    r"google(?:\s+cloud)?|gcp|oracle|cisco|comptia|freecodecamp|ibm|meta|"
+    r"databricks|snowflake|hackerrank|leetcode)$",
+    re.I,
+)
+_CERT_TIER_OR_TOPIC_RE = re.compile(
+    r"\b(?:foundations?|fundamentals?|associate|professional|practitioner|"
+    r"architect|specialty|specialization|specialisation|certified|certification|certificate)\b",
+    re.I,
+)
+
+
+_ORG_ISSUER_HINT_RE = re.compile(
+    r"\b(?:university|institute|college|academy|school|online|press|inc\.?|llc|ltd\.?|"
+    r"corp\.?|corporation|foundation|organization|organisation|labs?|team|society|"
+    r"council|association|board|ministry|department|issued\s+by|credential\s+id)\b",
+    re.I,
+)
+
+
+def _looks_like_issuer_or_meta_part(part: str) -> bool:
+    clean = part.strip()
+    if not clean:
+        return True
+    if re.fullmatch(r"(?:19|20)\d{2}", clean):
+        return True
+    if _KNOWN_BARE_ISSUER_RE.fullmatch(clean):
+        return True
+    if _ORG_ISSUER_HINT_RE.search(clean):
+        return True
+    return bool(re.fullmatch(r"(?=.*\d)[A-Z0-9\-/]{3,16}", clean, re.I))
+
+
+def _is_standalone_cert_or_award_part(part: str) -> bool:
+    clean = part.strip()
+    if not clean or _looks_like_issuer_or_meta_part(clean):
+        return False
+    return bool(
+        _CERTIFICATION_STRONG_RE.search(clean)
+        or _CERT_TIER_OR_TOPIC_RE.search(clean)
+        or _ACHIEVEMENT_SIGNAL_RE.search(clean)
+        or _LEADERSHIP_STRONG_RE.search(clean)
+        or _CERTIFICATION_PLATFORM_RE.search(clean)
+    )
+
+
+def split_multi_entry_line(line: str) -> list[str]:
+    """Split pipe- or semicolon-delimited multi-entry lines without splitting cert+issuer pipes."""
+    clean = line.strip()
+    if not clean:
+        return []
+    if _PROJECT_META_LABEL_RE.search(clean) or _PROJECT_COMBINED_STRONG_RE.search(clean):
+        return [clean]
+    if _INTERNSHIP_COMBINED_RE.search(clean):
+        return [clean]
+
+    semi_parts = [p.strip() for p in re.split(r"\s*;\s*", clean) if p.strip()]
+    semi_standalone = sum(1 for p in semi_parts if _is_standalone_cert_or_award_part(p))
+    semi_has_issuer_or_meta = any(
+        _looks_like_issuer_or_meta_part(p) for p in semi_parts[1:]
+    )
+    if (
+        len(semi_parts) >= 2
+        and (semi_standalone >= 2 or not semi_has_issuer_or_meta)
+        and not any(
+            re.match(r"^(?:credential\s+id|id)\s*:", p, re.I) or "http" in p.lower()
+            for p in semi_parts
+        )
+    ):
+        candidates = semi_parts
+    else:
+        candidates = [clean]
+
+    final_items: list[str] = []
+    for cand in candidates:
+        if "|" in cand:
+            pipe_parts = [p.strip() for p in cand.split("|") if p.strip()]
+            standalone_count = sum(1 for p in pipe_parts if _is_standalone_cert_or_award_part(p))
+            has_issuer_or_meta_tail = any(
+                _looks_like_issuer_or_meta_part(p) for p in pipe_parts[1:]
+            )
+            if len(pipe_parts) >= 2 and (standalone_count >= 2 or not has_issuer_or_meta_tail):
+                final_items.extend(pipe_parts)
+                continue
+        final_items.append(cand)
+    return final_items
+
+
+def _parse_inline_category_label(line: str) -> tuple[list[str], str] | None:
+    stripped = _BULLET_PREFIX_RE.sub("", line.strip()).strip()
+    if ":" not in stripped or "http" in stripped.lower().split(":", 1)[0]:
+        return None
+    label_part, rest = stripped.split(":", 1)
+    label_clean = _clean_heading_text(label_part)
+    if not label_clean or len(label_clean.split()) > 6:
+        return None
+    matched = _match_section_heading(label_clean)
+    if matched is None:
+        return None
+    return matched, rest.strip()
+
+
 def _group_combined_entries(lines: list[str], categories: list[str]) -> list[str]:
     entries: list[str] = []
     current: list[str] = []
@@ -846,6 +1247,24 @@ def _group_combined_entries(lines: list[str], categories: list[str]) -> list[str
             continue
         if current and _BULLET_PREFIX_RE.match(current[-1]):
             _flush()
+        elif current:
+            current_cat = _classify_combined_entry("\n".join(current), categories)
+            line_cat = _classify_combined_entry(line, categories)
+            looks_like_wrapped = (
+                line[0].islower()
+                or current[-1].endswith((",", ";", ":"))
+                or bool(re.match(r"^(?:issued\s+by|by|at|on)\b", line, re.I))
+                or bool(re.fullmatch(r"(?:\(?20[0-3]\d\)?|\(?19[89]\d\)?)", line))
+            )
+            if _parse_inline_category_label(line) is not None or (
+                not looks_like_wrapped
+                and (
+                    (line_cat is not None and current_cat != line_cat)
+                    or (line_cat is not None and not line[0].islower())
+                    or (current_cat is not None and line_cat is None)
+                )
+            ):
+                _flush()
         current.append(line)
     _flush()
     return entries
@@ -861,6 +1280,7 @@ def _split_combined_section(
     grouped: dict[str, list[str]] = {}
     order: list[str] = []
     active_sub_category: str | None = None
+    inline_parent_category: str | None = None
     pending_lines: list[str] = []
 
     def _append_entry(category: str, text: str) -> None:
@@ -870,19 +1290,59 @@ def _split_combined_section(
         grouped[category].append(text)
 
     def _flush_pending() -> None:
+        nonlocal inline_parent_category
         if not pending_lines:
+            inline_parent_category = None
             return
-        for entry in _group_combined_entries(pending_lines, categories):
-            if active_sub_category is not None:
-                _append_entry(active_sub_category, entry)
-            else:
-                classified = _classify_combined_entry(entry, categories)
-                _append_entry(classified or "general", entry)
+        forced_cat = inline_parent_category or active_sub_category
+        target_cats = [forced_cat] if forced_cat is not None else categories
+        for entry in _group_combined_entries(pending_lines, target_cats):
+            whole_class = forced_cat or _classify_combined_entry(entry, target_cats)
+            if whole_class in {"projects", "internships", "experience", "education"}:
+                _append_entry(whole_class, entry)
+                continue
+            for piece in split_multi_entry_line(entry):
+                if forced_cat is not None:
+                    _append_entry(forced_cat, piece)
+                else:
+                    classified = _classify_combined_entry(piece, target_cats)
+                    _append_entry(classified or "general", piece)
         pending_lines.clear()
+        inline_parent_category = None
 
     for raw in lines:
         line = raw.strip()
-        if line and not _BULLET_PREFIX_RE.match(line):
+        if not line:
+            if inline_parent_category is not None:
+                _flush_pending()
+            else:
+                pending_lines.append(line)
+            continue
+
+        inline = _parse_inline_category_label(line)
+        if inline is not None:
+            label_cats, rest = inline
+            scoped = [c for c in label_cats if c in categories] or label_cats
+            if not rest and not _BULLET_PREFIX_RE.match(line):
+                _flush_pending()
+                active_sub_category = scoped[0] if len(scoped) == 1 else None
+                continue
+            if rest:
+                _flush_pending()
+                if len(scoped) == 1:
+                    active_sub_category = None
+                    inline_parent_category = scoped[0]
+                    pending_lines.append(rest)
+                else:
+                    active_sub_category = None
+                    for piece in split_multi_entry_line(rest):
+                        classified = _classify_combined_entry(piece, scoped)
+                        fallback = "certifications" if scoped[0] == "certifications" else "general"
+                        _append_entry(classified or fallback, piece)
+                continue
+        if not _BULLET_PREFIX_RE.match(line):
+            if inline_parent_category is not None:
+                _flush_pending()
             sub_match = _match_single_section(_clean_heading_text(line))
             if sub_match is not None and sub_match in categories:
                 _flush_pending()

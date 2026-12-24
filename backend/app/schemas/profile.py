@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.schemas.resume import (
     AchievementItemSchema,
@@ -38,6 +38,7 @@ class CandidateProfileResponse(BaseModel):
     frameworks: list[str] = Field(default_factory=list)
     databases: list[str] = Field(default_factory=list)
     ai_ml_skills: list[str] = Field(default_factory=list)
+    skill_provenance: dict[str, dict[str, str]] = Field(default_factory=dict)
     experience: list[ExperienceItemSchema] = Field(default_factory=list)
     internship_experience: list[ExperienceItemSchema] = Field(default_factory=list)
     projects: list[ProjectItemSchema] = Field(default_factory=list)
@@ -48,6 +49,22 @@ class CandidateProfileResponse(BaseModel):
     desired_salary_min: int | None = None
     desired_salary_currency: str = "USD"
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _extract_skill_provenance_from_links(self) -> "CandidateProfileResponse":
+        if "_skill_provenance" in self.links:
+            links_copy = dict(self.links)
+            raw_prov = links_copy.pop("_skill_provenance", None)
+            self.links = links_copy
+            if isinstance(raw_prov, dict) and not self.skill_provenance:
+                cleaned: dict[str, dict[str, str]] = {}
+                for cat, mapping in raw_prov.items():
+                    if isinstance(mapping, dict):
+                        cleaned[str(cat)] = {
+                            str(k): str(v) for k, v in mapping.items() if v
+                        }
+                self.skill_provenance = cleaned
+        return self
 
 
 class CandidateProfileUpdateRequest(BaseModel):
@@ -68,6 +85,8 @@ class CandidateProfileUpdateRequest(BaseModel):
     frameworks: list[str] | None = None
     databases: list[str] | None = None
     ai_ml_skills: list[str] | None = None
+    confirmed_skills: list[str] | dict[str, list[str]] | None = None
+    skill_provenance: dict[str, dict[str, str]] | None = None
     experience: list[ExperienceItemSchema] | None = None
     internship_experience: list[ExperienceItemSchema] | None = None
     projects: list[ProjectItemSchema] | None = None

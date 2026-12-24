@@ -13,11 +13,15 @@ import type {
   CertificationItem,
   EducationItem,
   ExperienceItem,
+  LeadershipItem,
   ProjectItem,
 } from '../../types/api';
 
 interface ProfileEditorProps {
   profile: CandidateProfile;
+  leadership?: LeadershipItem[];
+  leadershipSourceFilename?: string | null;
+  leadershipSourceVersion?: number | null;
 }
 
 interface KeyedItem<T> {
@@ -178,7 +182,12 @@ function ExperienceSection({
   );
 }
 
-export function ProfileEditor({ profile }: ProfileEditorProps) {
+export function ProfileEditor({
+  profile,
+  leadership = [],
+  leadershipSourceFilename = null,
+  leadershipSourceVersion = null,
+}: ProfileEditorProps) {
   const queryClient = useQueryClient();
   const fieldIdPrefix = useId();
 
@@ -213,6 +222,9 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
   const [frameworksText, setFrameworksText] = useState(profile.frameworks.join(', '));
   const [databasesText, setDatabasesText] = useState(profile.databases.join(', '));
   const [aiMlText, setAiMlText] = useState(profile.ai_ml_skills.join(', '));
+  const [skillProvenance, setSkillProvenance] = useState<Record<string, Record<string, string>>>(
+    () => profile.skill_provenance ?? {},
+  );
 
   const [education, setEducation] = useState<KeyedItem<EducationItem>[]>(() =>
     toKeyedList(profile.education),
@@ -261,6 +273,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
     setFrameworksText((profile.frameworks ?? []).join(', '));
     setDatabasesText((profile.databases ?? []).join(', '));
     setAiMlText((profile.ai_ml_skills ?? []).join(', '));
+    setSkillProvenance(profile.skill_provenance ?? {});
     setEducation(toKeyedList(profile.education));
     setExperience(toKeyedList(profile.experience));
     setInternships(toKeyedList(profile.internship_experience));
@@ -283,14 +296,43 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
     },
   });
 
-  function updateKeyedItem<T>(
+  function updateKeyedItem<T extends object>(
     setter: React.Dispatch<React.SetStateAction<KeyedItem<T>[]>>,
     key: string,
     patch: Partial<T>,
   ) {
     setter((prev) =>
-      prev.map((entry) => (entry._key === key ? { ...entry, data: { ...entry.data, ...patch } } : entry)),
+      prev.map((entry) => {
+        if (entry._key !== key) return entry;
+        const rec = entry.data as Record<string, unknown>;
+        const hasResumeProvenance =
+          rec.sync_source === 'manual_override' ||
+          rec.sync_source === 'resume' ||
+          Boolean(
+            rec.origin_key || rec.source_resume_id || rec.evidence_text || rec.source_section,
+          );
+        return {
+          ...entry,
+          data: {
+            ...entry.data,
+            ...patch,
+            sync_source: hasResumeProvenance ? 'manual_override' : 'manual',
+          },
+        };
+      }),
     );
+  }
+
+  function confirmCategorySkill(category: string, skill: string) {
+    const low = skill.trim().toLowerCase();
+    if (!low) return;
+    setSkillProvenance((prev) => ({
+      ...prev,
+      [category]: {
+        ...(prev[category] ?? {}),
+        [low]: 'user_confirmed',
+      },
+    }));
   }
 
   function handleSave(e: FormEvent) {
@@ -341,6 +383,7 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
       frameworks: splitCommaList(frameworksText),
       databases: splitCommaList(databasesText),
       ai_ml_skills: splitCommaList(aiMlText),
+      skill_provenance: skillProvenance,
       education: education.map(({ data }) => data),
       experience: sanitizeExperience(experience),
       internship_experience: sanitizeExperience(internships),
@@ -357,7 +400,8 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
   const summaryId = `${fieldIdPrefix}-summary`;
 
   return (
-    <form onSubmit={handleSave} className="space-y-6">
+    <div className="space-y-6">
+      <form onSubmit={handleSave} className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-white">Structured Candidate Profile</h2>
@@ -532,6 +576,57 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
             placeholder="RAG, Sentence Transformers, LLMs"
           />
         </div>
+        {(
+          [
+            ['programming_languages', languagesText],
+            ['frameworks', frameworksText],
+            ['databases', databasesText],
+            ['ai_ml_skills', aiMlText],
+          ] as const
+        ).some(([cat]) => Object.values(skillProvenance[cat] ?? {}).includes('resume')) && (
+          <div className="mt-4 space-y-2 border-t border-slate-800 pt-3">
+            <p className="text-xs text-slate-400">
+              Confirm resume-extracted skills you want preserved across future resume uploads:
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ['programming_languages', languagesText],
+                  ['frameworks', frameworksText],
+                  ['databases', databasesText],
+                  ['ai_ml_skills', aiMlText],
+                ] as const
+              ).flatMap(([cat, rawText]) =>
+                splitCommaList(rawText)
+                  .filter((skill) => {
+                    const state = skillProvenance[cat]?.[skill.toLowerCase()];
+                    return state === 'resume' || state === 'user_confirmed';
+                  })
+                  .map((skill) => {
+                    const state = skillProvenance[cat]?.[skill.toLowerCase()];
+                    const isConfirmed = state === 'user_confirmed';
+                    return (
+                      <button
+                        key={`${cat}-${skill.toLowerCase()}`}
+                        type="button"
+                        onClick={() => confirmCategorySkill(cat, skill)}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs ${
+                          isConfirmed
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                            : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-indigo-400'
+                        }`}
+                      >
+                        <span>{skill}</span>{' '}
+                        <span className="text-[10px] opacity-80">
+                          {isConfirmed ? 'Confirmed' : 'Confirm'}
+                        </span>
+                      </button>
+                    );
+                  }),
+              )}
+            </div>
+          </div>
+        )}
       </Card>
 
       <Card
@@ -984,5 +1079,52 @@ export function ProfileEditor({ profile }: ProfileEditorProps) {
         </Button>
       </div>
     </form>
+
+    {leadership.length > 0 && (
+      <Card
+        title="Leadership & Positions of Responsibility"
+        subtitle={
+          leadershipSourceVersion
+            ? `Read-only snapshot from ${leadershipSourceFilename ?? 'uploaded resume'} (v${leadershipSourceVersion}). Stored per resume version in Resume.parsed_data, not as an independent CandidateProfile field — Save profile above does not modify these entries.`
+            : 'Read-only snapshot stored per resume version in Resume.parsed_data, not as an independent CandidateProfile database field — Save profile above does not modify these entries.'
+        }
+        action={
+          <Badge tone="neutral">
+            {leadershipSourceVersion ? `Read-Only · Resume v${leadershipSourceVersion}` : 'Read-Only · Resume Snapshot'}
+          </Badge>
+        }
+      >
+        <div className="space-y-3">
+          {leadership.map((item, idx) => (
+            <div
+              key={`${item.role}-${item.organization ?? 'org'}-${item.dates ?? idx}`}
+              className="rounded-lg border border-slate-800 bg-slate-950/60 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge tone="accent">Leadership #{idx + 1}</Badge>
+                  <span className="text-sm font-semibold text-white">{item.role}</span>
+                </div>
+                {item.dates && <span className="text-xs text-slate-400">{item.dates}</span>}
+              </div>
+              {item.organization && (
+                <p className="mt-1 text-sm text-slate-300">{item.organization}</p>
+              )}
+              {item.description && (
+                <p className="mt-1 text-xs text-slate-400">{item.description}</p>
+              )}
+              {item.bullets.length > 0 && (
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-slate-300">
+                  {item.bullets.map((bullet, bIdx) => (
+                    <li key={`${item.role}-${bullet.slice(0, 32)}-${bIdx}`}>{bullet}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      </Card>
+    )}
+    </div>
   );
 }
