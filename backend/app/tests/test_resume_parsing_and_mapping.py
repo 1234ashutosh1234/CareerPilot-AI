@@ -3448,3 +3448,475 @@ def test_v26_trailing_legal_suffix_normalization_preserves_internal_words() -> N
         )
         assert len(reconciled) == 1
         assert reconciled[0]["company"] == "Acme Labs"
+
+
+@pytest.mark.asyncio
+async def test_v31_adjacent_internships_without_bullets_or_blank_lines() -> None:
+    raw = "\n".join(
+        [
+            "Riya Sharma",
+            "riya.sharma@example.com | Bengaluru, India",
+            "INTERNSHIPS",
+            "Cyber Security Intern (Offline)",
+            "XpertIntern & Cyberous Pvt. Ltd.",
+            "October 2026 to November 2026",
+            "Completed four-week offline Cyber Security assignments and project work.",
+            "Data Analyst Intern",
+            "Bluestock Fintech",
+            "May 2026 to July 2026",
+            (
+                "Python/Pandas data cleaning on mutual fund NAV datasets "
+                "and Streamlit/Plotly dashboards."
+            ),
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert len(parsed.internship_experience) == 2
+    assert len(parsed.experience) == 0
+
+    first, second = parsed.internship_experience
+    assert first.role == "Cyber Security Intern (Offline)"
+    assert first.company == "XpertIntern & Cyberous Pvt. Ltd."
+    assert first.start_date == "October 2026"
+    assert first.end_date == "November 2026"
+    assert first.is_internship is True
+    assert "four-week offline Cyber Security" in (first.description or "")
+
+    assert second.role == "Data Analyst Intern"
+    assert second.company == "Bluestock Fintech"
+    assert second.start_date == "May 2026"
+    assert second.end_date == "July 2026"
+    assert second.is_internship is True
+    assert "mutual fund NAV datasets" in (second.description or "")
+
+
+@pytest.mark.asyncio
+async def test_v31_detached_project_descriptions_and_titles_consistent_with_chunks() -> None:
+    raw = "\n".join(
+        [
+            "PROJECTS",
+            "DevFlow – AI-Assisted Code Review & Collaboration Platform",
+            "Tech Stack: FastAPI, React, PostgreSQL",
+            "",
+            (
+                "Built a multi-user code review workflow with diff annotations "
+                "and asynchronous status updates."
+            ),
+            "",
+            "PharmaGuard / AIVOA – AI Customer Complaint Management",
+            "",
+            (
+                "Engineered an 8-node LangGraph workflow with Groq structured outputs, "
+                "human-in-the-loop review, PostgreSQL audit trail, and 23 pytest API tests."
+            ),
+            "",
+            "DPI Governance AI – NLP & Decision Support Platform",
+            "Implemented document classification and retrieval scoring for civic policy filings.",
+            "",
+            "CareerPilot AI – Full-Stack RAG & Document Intelligence",
+            "Designed versioned resume ingestion and hybrid section chunking backed by pgvector.",
+            "",
+            "IIMBx Course Helpdesk – AI Safety & Reliability Suite",
+            "",
+            (
+                "Hardened an AI helpdesk backend with 148 pytest checks covering validation, "
+                "caching, idempotency, prompt-injection defense, and error handling."
+            ),
+            "",
+            "Invoice Checker – Structured LLM Extraction & Validation API",
+            (
+                "Automated invoice JSON extraction via Gemini API with MIME-type/binary "
+                "signature checks, Pydantic schemas, and 26 offline pytest tests."
+            ),
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert len(parsed.projects) == 6
+    assert [p.name for p in parsed.projects] == [
+        "DevFlow – AI-Assisted Code Review & Collaboration Platform",
+        "PharmaGuard / AIVOA – AI Customer Complaint Management",
+        "DPI Governance AI – NLP & Decision Support Platform",
+        "CareerPilot AI – Full-Stack RAG & Document Intelligence",
+        "IIMBx Course Helpdesk – AI Safety & Reliability Suite",
+        "Invoice Checker – Structured LLM Extraction & Validation API",
+    ]
+    assert "8-node LangGraph workflow" in (parsed.projects[1].description or "")
+    assert "148 pytest checks" in (parsed.projects[4].description or "")
+    assert "Automated invoice JSON extraction" in (parsed.projects[5].description or "")
+    assert all(p.link is None for p in parsed.projects)
+    assert all(p.dates is None for p in parsed.projects)
+
+    chunks = chunk_resume_sections(sections, resume_id=uuid4(), resume_version=1)
+    project_chunks = [c for c in chunks if c.section_name == "projects"]
+    assert len(project_chunks) == 6
+    assert [c.chunk_metadata["project_title"] for c in project_chunks] == [
+        p.name for p in parsed.projects
+    ]
+
+    # Hyphenated compound starting with "Built-In" must still remain a distinct project title.
+    compound_raw = "\n".join(
+        [
+            "PROJECTS",
+            "Built-In Tools Dashboard",
+            "Tech Stack: TypeScript, React",
+            "Developed an internal operations workspace with live telemetry widgets.",
+        ]
+    )
+    compound_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(compound_raw), compound_raw
+    )
+    assert len(compound_parsed.projects) == 1
+    assert compound_parsed.projects[0].name == "Built-In Tools Dashboard"
+    assert "internal operations workspace" in (compound_parsed.projects[0].description or "")
+
+
+@pytest.mark.asyncio
+async def test_v31_achievements_and_leadership_combined_heading_classifies_certifications() -> None:
+    raw = "\n".join(
+        [
+            "SKILLS",
+            "Python, Power BI, SQL",
+            "ACHIEVEMENTS & LEADERSHIP",
+            "• Microsoft Power BI Data Analyst (PL-300)",
+            "• Oracle AI Foundations – Agentic AI",
+            "• NPTEL Cloud & Distributed Systems – Elite (73%)",
+            "• Rank 1 Winner, Nexus AI Quiz Ignite 2026",
+            "• Google Student Ambassador 2026",
+            "• T&P Coordinator & Tech Fest Coordinator",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert len(parsed.certifications) == 3
+    cert_names = [c.name for c in parsed.certifications]
+    assert cert_names == [
+        "Microsoft Power BI Data Analyst (PL-300)",
+        "Oracle AI Foundations – Agentic AI",
+        "NPTEL Cloud & Distributed Systems – Elite (73%)",
+    ]
+    assert all(c.source_section == "ACHIEVEMENTS & LEADERSHIP" for c in parsed.certifications)
+    assert all(c.issuer is None for c in parsed.certifications)
+
+    assert [a.title for a in parsed.achievements] == ["Rank 1 Winner, Nexus AI Quiz Ignite 2026"]
+    assert [item.role for item in parsed.leadership] == [
+        "Google Student Ambassador 2026",
+        "T&P Coordinator & Tech Fest Coordinator",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_v31_pdf_hyperlinks_bare_portfolio_and_no_social_fabrication() -> None:
+    from app.services.resume_parser import validate_and_extract_resume
+
+    open_pdf: Any = pymupdf.open
+    doc: Any = open_pdf()
+    page = doc.new_page()
+    page.insert_text((40, 40), "Alex Synthetic", fontsize=12)
+    contact_line = (
+        "alex.synthetic@example.com | +1-202-555-0199 | Bengaluru, India | "
+        "LinkedIn | GitHub | alexdev.in"
+    )
+    page.insert_text((40, 58), contact_line, fontsize=9.5)
+    page.insert_text((40, 88), "SUMMARY", fontsize=10.5)
+    page.insert_text(
+        (40, 105),
+        "Backend engineer building resilient data and API systems.",
+        fontsize=9.5,
+    )
+
+    linkedin_rects = page.search_for("LinkedIn")
+    github_rects = page.search_for("GitHub")
+    assert linkedin_rects and github_rects
+    page.insert_link(
+        {
+            "kind": pymupdf.LINK_URI,
+            "from": linkedin_rects[0],
+            "uri": "https://www.linkedin.com/in/alex-synthetic",
+        }
+    )
+    page.insert_link(
+        {
+            "kind": pymupdf.LINK_URI,
+            "from": github_rects[0],
+            "uri": "https://github.com/alex-synthetic",
+        }
+    )
+    pdf_bytes = bytes(doc.tobytes())
+    doc.close()
+
+    parsed_doc = validate_and_extract_resume(
+        filename="synthetic_links.pdf",
+        content_type="application/pdf",
+        file_bytes=pdf_bytes,
+    )
+    extracted = await ResumeIntelligenceAgent().extract(parsed_doc.sections, parsed_doc.raw_text)
+    assert extracted.candidate_name == "Alex Synthetic"
+    assert extracted.contact_details.email == "alex.synthetic@example.com"
+    assert extracted.contact_details.location == "Bengaluru, India"
+    assert extracted.contact_details.linkedin == "https://www.linkedin.com/in/alex-synthetic"
+    assert extracted.contact_details.github == "https://github.com/alex-synthetic"
+    assert extracted.contact_details.portfolio == "https://alexdev.in"
+    assert extracted.warnings == []
+
+    # When social labels appear without URIs and only an email is given, do not fabricate links.
+    plain_raw = "\n".join(
+        [
+            "Jordan Test",
+            "jordan.test@example.com | LinkedIn | GitHub | Bengaluru, India",
+            "SUMMARY",
+            "Backend engineer working with Python and PostgreSQL.",
+        ]
+    )
+    plain_extracted = await ResumeIntelligenceAgent().extract(
+        split_into_sections(plain_raw), plain_raw
+    )
+    assert plain_extracted.contact_details.linkedin is None
+    assert plain_extracted.contact_details.github is None
+    assert plain_extracted.contact_details.portfolio is None
+    assert len(plain_extracted.warnings) == 2
+
+
+@pytest.mark.asyncio
+async def test_v31_reupload_preserves_manual_links_unknown_records_and_updates_projects(
+    client: AsyncClient,
+) -> None:
+    headers = await _register_and_auth_headers(client, f"v31_{uuid4().hex[:8]}@example.com")
+
+    # Seed manual preferences, social links, and an unknown-provenance achievement record.
+    seed_resp = await client.put(
+        "/api/v1/profile",
+        headers=headers,
+        json={
+            "remote_preference": "remote",
+            "desired_salary_min": 145000,
+            "desired_salary_currency": "EUR",
+            "work_authorization": "US Citizen",
+            "contact_details": {
+                "linkedin": "https://linkedin.com/in/manual-kept",
+                "portfolio": "https://manual-portfolio.example.dev",
+            },
+            "achievements": [
+                {
+                    "title": "Legacy Unknown Award",
+                    "description": "Manually curated historical note",
+                }
+            ],
+        },
+    )
+    assert seed_resp.status_code == 200
+
+    pdf_v1 = _build_pdf_from_lines(
+        [
+            "Taylor Morgan",
+            "taylor@example.com | Bengaluru, India",
+            "PROJECTS",
+            "CareerPilot AI – Full-Stack RAG Platform",
+            "Built initial document ingestion pipeline.",
+        ]
+    )
+    up1 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("resume_v1.pdf", pdf_v1, "application/pdf")},
+    )
+    assert up1.status_code == 201
+
+    pdf_v2 = _build_pdf_from_lines(
+        [
+            "Taylor Morgan",
+            "taylor@example.com | Bengaluru, India",
+            "PROJECTS",
+            "CareerPilot AI – Full-Stack RAG Platform",
+            "Re-architected hybrid chunking with pgvector retrieval and strict section metadata.",
+        ]
+    )
+    up2 = await client.post(
+        "/api/v1/resumes/upload",
+        headers=headers,
+        files={"file": ("resume_v2.pdf", pdf_v2, "application/pdf")},
+    )
+    assert up2.status_code == 201
+
+    profile_resp = await client.get("/api/v1/profile", headers=headers)
+    assert profile_resp.status_code == 200
+    prof = profile_resp.json()
+
+    assert prof["contact_details"]["linkedin"] == "https://linkedin.com/in/manual-kept"
+    assert prof["contact_details"]["portfolio"] == "https://manual-portfolio.example.dev"
+    assert prof["desired_salary_min"] == 145000
+    assert prof["desired_salary_currency"] == "EUR"
+    assert prof["work_authorization"] == "US Citizen"
+    assert prof["remote_preference"] == "remote"
+    assert [a["title"] for a in prof["achievements"]] == ["Legacy Unknown Award"]
+    assert len(prof["projects"]) == 1
+    assert "Re-architected hybrid chunking" in (prof["projects"][0]["description"] or "")
+    assert prof["projects"][0]["dates"] is None
+
+
+@pytest.mark.asyncio
+async def test_v31_academic_abbreviations_not_treated_as_portfolio_or_contact_signal() -> None:
+    from app.agents.resume_intelligence import _has_contact_signal_line
+
+    assert not _has_contact_signal_line("B.Tech Computer Science")
+    assert not _has_contact_signal_line("M.Tech in AI")
+    assert not _has_contact_signal_line("B.Com Honors")
+    assert _has_contact_signal_line("alexdev.in")
+
+    deg_only_raw = "\n".join(
+        [
+            "B.Tech",
+            "M.Tech",
+            "B.Com",
+            "Kiran Rao",
+            "kiran.rao@example.com | Chennai, India",
+            "EDUCATION",
+            "M.Tech in Artificial Intelligence",
+            "B.Tech in Computer Science",
+            "State Technical University",
+        ]
+    )
+    deg_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(deg_only_raw), deg_only_raw
+    )
+    assert deg_parsed.candidate_name == "Kiran Rao"
+    assert deg_parsed.contact_details.portfolio is None
+
+    mixed_raw = "\n".join(
+        [
+            "Kiran Rao",
+            "B.Tech | M.Tech | B.Com | alexdev.in | kiran.rao@example.com",
+            "SUMMARY",
+            "Backend engineer focusing on Python services.",
+        ]
+    )
+    mixed_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(mixed_raw), mixed_raw
+    )
+    assert mixed_parsed.contact_details.portfolio == "https://alexdev.in"
+
+
+@pytest.mark.asyncio
+async def test_v31_consecutive_one_line_experience_headers_without_blanks_or_bullets() -> None:
+    raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Senior Backend Engineer | Apex Corp | Jan 2024 – Dec 2024",
+            "Platform Engineer | Horizon Systems | Feb 2023 – Dec 2023",
+            "Backend Intern | Nimbus Labs | May 2022 – Jul 2022",
+        ]
+    )
+    parsed = await ResumeIntelligenceAgent().extract(split_into_sections(raw), raw)
+
+    assert len(parsed.experience) == 2
+    assert len(parsed.internship_experience) == 1
+    assert [(e.role, e.company, e.start_date, e.end_date) for e in parsed.experience] == [
+        ("Senior Backend Engineer", "Apex Corp", "Jan 2024", "Dec 2024"),
+        ("Platform Engineer", "Horizon Systems", "Feb 2023", "Dec 2023"),
+    ]
+    assert parsed.internship_experience[0].role == "Backend Intern"
+    assert parsed.internship_experience[0].company == "Nimbus Labs"
+    assert parsed.internship_experience[0].start_date == "May 2022"
+    assert parsed.internship_experience[0].end_date == "Jul 2022"
+
+
+@pytest.mark.asyncio
+async def test_v31_pdf_icon_header_links_and_non_header_links_stay_scoped() -> None:
+    from app.services.resume_parser import validate_and_extract_resume
+
+    open_pdf: Any = pymupdf.open
+    doc: Any = open_pdf()
+    page = doc.new_page()
+    # Name-only top block + unmatched icon-only rects immediately below it, before SUMMARY.
+    page.insert_text((40, 40), "Meera Nair", fontsize=12)
+    page.insert_text((40, 95), "SUMMARY", fontsize=10.5)
+    page.insert_text((40, 112), "Data engineer building ETL workflows.", fontsize=9.5)
+    page.insert_text((40, 260), "PROJECTS", fontsize=10.5)
+    page.insert_text((40, 280), "Pipeline Orchestrator", fontsize=9.5)
+    page.insert_text((40, 296), "Built DAG scheduling with Postgres.", fontsize=9.5)
+
+    # Icon-only link hotspots in the header without anchor text
+    page.insert_link(
+        {
+            "kind": pymupdf.LINK_URI,
+            "from": pymupdf.Rect(240, 32, 255, 46),
+            "uri": "https://www.linkedin.com/in/meera-nair",
+        }
+    )
+    page.insert_link(
+        {
+            "kind": pymupdf.LINK_URI,
+            "from": pymupdf.Rect(265, 32, 280, 46),
+            "uri": "https://meeranair.dev",
+        }
+    )
+    # Non-header clickable link on the project title inside PROJECTS section
+    proj_rects = page.search_for("Pipeline Orchestrator")
+    assert proj_rects
+    page.insert_link(
+        {
+            "kind": pymupdf.LINK_URI,
+            "from": proj_rects[0],
+            "uri": "https://github.com/example-org/pipeline-orchestrator",
+        }
+    )
+    pdf_bytes = bytes(doc.tobytes())
+    doc.close()
+
+    parsed_doc = validate_and_extract_resume(
+        filename="icon_and_project_links.pdf",
+        content_type="application/pdf",
+        file_bytes=pdf_bytes,
+    )
+    extracted = await ResumeIntelligenceAgent().extract(parsed_doc.sections, parsed_doc.raw_text)
+
+    assert extracted.candidate_name == "Meera Nair"
+    assert extracted.contact_details.linkedin == "https://www.linkedin.com/in/meera-nair"
+    assert extracted.contact_details.portfolio == "https://meeranair.dev"
+    # Project GitHub link outside header must not become contact_details.github.
+    assert extracted.contact_details.github is None
+    assert len(extracted.projects) == 1
+    assert extracted.projects[0].name == "Pipeline Orchestrator"
+    assert extracted.projects[0].link == "https://github.com/example-org/pipeline-orchestrator"
+
+
+@pytest.mark.asyncio
+async def test_v31_action_like_project_titles_and_periodless_detached_descriptions() -> None:
+    raw = "\n".join(
+        [
+            "PROJECTS",
+            "Automated Test Runner",
+            "",
+            "Engineered a high-throughput message broker with Kafka and Redis",
+            "",
+            "Created Content Moderation API",
+            (
+                "Developed an offline evaluation suite for deterministic schema validation "
+                "across PDF inputs"
+            ),
+            "",
+            "Built-In Tools Dashboard",
+            "Implemented live telemetry widgets with WebSockets and React",
+        ]
+    )
+    sections = split_into_sections(raw)
+    parsed = await ResumeIntelligenceAgent().extract(sections, raw)
+
+    assert [p.name for p in parsed.projects] == [
+        "Automated Test Runner",
+        "Created Content Moderation API",
+        "Built-In Tools Dashboard",
+    ]
+    assert "high-throughput message broker" in (parsed.projects[0].description or "")
+    assert "offline evaluation suite" in (parsed.projects[1].description or "")
+    assert "live telemetry widgets" in (parsed.projects[2].description or "")
+
+    chunks = chunk_resume_sections(sections, resume_id=uuid4(), resume_version=1)
+    project_chunks = [c for c in chunks if c.section_name == "projects"]
+    assert [c.chunk_metadata["project_title"] for c in project_chunks] == [
+        p.name for p in parsed.projects
+    ]

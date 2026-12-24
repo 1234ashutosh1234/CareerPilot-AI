@@ -112,11 +112,25 @@ SECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _HEADING_SPLIT_RE = re.compile(r"\s*(?:,|&|/|\||\band\b)\s*", re.I)
 _BULLET_PREFIX_RE = re.compile(r"^\s*[•●▪◦\-*–—]\s+")
+_CERTIFICATION_EXAM_CODE_PATTERN_RE = re.compile(
+    r"(?:\b(?:microsoft|azure|power\s+bi|aws|amazon|oracle|google\s+cloud|gcp|cisco|comptia|"
+    r"kubernetes|databricks|snowflake|terraform|salesforce)\b[^()\n]{0,60}"
+    r"\(\s*[A-Z]{2,5}-\d{2,4}(?:\s*[,/]\s*[^)]*)?\)|"
+    r"\(\s*(?:PL|AZ|AI|DP|SC|MS|MB|DVA|SAA|SOA|DOP|CLF|MLS|SCS|CCNA|CCNP|CKAD|CKA|CKS|"
+    r"OCA|OCP|PCAP|PCEP)-\d{2,4}(?:\s*[,/]\s*[^)]*)?\))",
+    re.I,
+)
+_NPTEL_STRONG_CERT_RE = re.compile(
+    r"\bnptel\b.*(?:\belite\b|\bsilver\b|\bgold\b|\btopper\b|\bcertif|\(\s*\d{1,3}%\s*\))",
+    re.I,
+)
 _CERTIFICATION_STRONG_RE = re.compile(
     r"\b(?:certified|certifications?|certificates?|credentials?|licenses?|licensed|"
     r"specialization|specialisation|nanodegree|bootcamp|course\s+completion|"
     r"completed\s+(?:the\s+)?course|verified\s+certificate|issued\s+by|"
     r"credential\s+id|badge|"
+    r"microsoft\s+(?:power\s+bi\s+data\s+analyst|azure\s+(?:ai|data|cloud|security|"
+    r"solutions?|developer|administrator|fundamentals)|certified)|"
     r"(?:oracle|aws|azure|google\s+cloud|gcp|ai|cloud|data|security|database)"
     r"(?:\s+ai|\s+cloud|\s+data)?\s+(?:foundations?|fundamentals?))\b",
     re.I,
@@ -272,8 +286,115 @@ def validate_and_extract_resume(
     )
 
 
+def _normalize_pdf_uri(raw_uri: str) -> str | None:
+    uri = raw_uri.strip()
+    if not uri:
+        return None
+    lower = uri.lower()
+    if lower.startswith(("http://", "https://")):
+        return uri
+    if lower.startswith("mailto:"):
+        email_part = uri.split(":", 1)[1].split("?", 1)[0].strip()
+        return email_part if "@" in email_part else None
+    return None
+
+
+def _rects_intersect_with_pad(
+    rect_a: tuple[float, float, float, float],
+    rect_b: tuple[float, float, float, float],
+    *,
+    pad: float = 2.0,
+) -> bool:
+    ax0, ay0, ax1, ay1 = rect_a
+    bx0, by0, bx1, by1 = rect_b
+    return (ax0 - pad) <= bx1 and (ax1 + pad) >= bx0 and (ay0 - pad) <= by1 and (ay1 + pad) >= by0
+
+
+def _collect_page_line_boxes(page: Any) -> list[tuple[tuple[float, float, float, float], str]]:
+    line_boxes: list[tuple[tuple[float, float, float, float], str]] = []
+    try:
+        page_dict = page.get_text("dict")
+    except Exception:
+        return line_boxes
+    if not isinstance(page_dict, dict):
+        return line_boxes
+    for block in page_dict.get("blocks", []):
+        if not isinstance(block, dict) or block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            if not isinstance(line, dict):
+                continue
+            bbox = line.get("bbox")
+            spans = line.get("spans", [])
+            line_text = "".join(
+                str(s.get("text") or "") for s in spans if isinstance(s, dict)
+            ).strip()
+            if (
+                bbox
+                and len(bbox) == 4
+                and line_text
+            ):
+                line_boxes.append(
+                    ((float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])), line_text)
+                )
+    return line_boxes
+
+
+def _annotate_block_with_links(
+    *,
+    block_rect: tuple[float, float, float, float],
+    block_text: str,
+    links_with_anchors: list[tuple[tuple[float, float, float, float], str, str]],
+    line_boxes: list[tuple[tuple[float, float, float, float], str]],
+    seen_uris: set[str],
+) -> str:
+    matching = [
+        (l_rect, l_uri, l_anchor)
+        for l_rect, l_uri, l_anchor in links_with_anchors
+        if _rects_intersect_with_pad(block_rect, l_rect)
+        and l_uri.rstrip("/").lower() not in seen_uris
+        and l_uri.rstrip("/").lower() not in block_text.lower()
+    ]
+    if not matching:
+        return block_text
+
+    lines = block_text.splitlines()
+    for l_rect, l_uri, l_anchor in matching:
+        norm_uri = l_uri.rstrip("/").lower()
+        if norm_uri in seen_uris or norm_uri in block_text.lower():
+            continue
+        target_idx: int | None = None
+        best_line_text: str | None = None
+        for box_rect, box_text in line_boxes:
+            if _rects_intersect_with_pad(
+                block_rect, box_rect, pad=1.0
+            ) and _rects_intersect_with_pad(box_rect, l_rect):
+                best_line_text = box_text
+                break
+        if best_line_text:
+            for idx, ln in enumerate(lines):
+                if best_line_text in ln or ln.strip() in best_line_text:
+                    target_idx = idx
+                    break
+        if target_idx is None and l_anchor:
+            anchor_low = l_anchor.lower()
+            for idx, ln in enumerate(lines):
+                if anchor_low in ln.lower():
+                    target_idx = idx
+                    break
+        if target_idx is None:
+            target_idx = len(lines) - 1
+        if (
+            0 <= target_idx < len(lines)
+            and l_uri.rstrip("/").lower() not in lines[target_idx].lower()
+        ):
+            lines[target_idx] = f"{lines[target_idx].rstrip()} | {l_uri}"
+            seen_uris.add(norm_uri)
+    return "\n".join(lines)
+
+
 def _extract_pdf_text(file_bytes: bytes) -> str:
-    """Extract reading-order text from PDF and detect scanned/image-only PDFs."""
+    """Extract reading-order text and clickable URI annotations from PDFs."""
     try:
         open_pdf: Any = pymupdf.open
         doc: Any = open_pdf(stream=file_bytes, filetype="pdf")
@@ -293,7 +414,71 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
                 (b for b in blocks if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()),
                 key=lambda b: (round(float(b[1]), 1), round(float(b[0]), 1)),
             )
-            joined = "\n".join(str(b[4]).strip() for b in text_blocks)
+            visible_page_text = "\n".join(str(b[4]).strip() for b in text_blocks)
+            seen_uris: set[str] = set()
+            links_with_anchors: list[tuple[tuple[float, float, float, float], str, str]] = []
+            try:
+                raw_links = page.get_links()
+            except Exception:
+                raw_links = []
+            for link in raw_links:
+                if not isinstance(link, dict):
+                    continue
+                norm_uri = _normalize_pdf_uri(str(link.get("uri") or ""))
+                rect = link.get("from")
+                if not norm_uri or rect is None:
+                    continue
+                if norm_uri.rstrip("/").lower() in visible_page_text.lower():
+                    seen_uris.add(norm_uri.rstrip("/").lower())
+                    continue
+                try:
+                    l_rect = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+                except Exception:
+                    continue
+                try:
+                    anchor_text = str(page.get_textbox(rect) or "").strip()
+                except Exception:
+                    anchor_text = ""
+                links_with_anchors.append((l_rect, norm_uri, anchor_text))
+
+            line_boxes = _collect_page_line_boxes(page) if links_with_anchors else []
+            rendered_blocks: list[str] = []
+            for b in text_blocks:
+                b_rect = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                b_text = str(b[4]).strip()
+                if links_with_anchors:
+                    b_text = _annotate_block_with_links(
+                        block_rect=b_rect,
+                        block_text=b_text,
+                        links_with_anchors=links_with_anchors,
+                        line_boxes=line_boxes,
+                        seen_uris=seen_uris,
+                    )
+                rendered_blocks.append(b_text)
+
+            # Preserve any unmatched top-of-page clickable URIs (for example icon-only links).
+            if links_with_anchors and rendered_blocks:
+                try:
+                    page_height = float(page.rect.height)
+                except Exception:
+                    page_height = 800.0
+                unmatched_header_uris: list[str] = []
+                for l_rect, l_uri, _ in links_with_anchors:
+                    norm_uri = l_uri.rstrip("/").lower()
+                    if norm_uri not in seen_uris and l_rect[1] <= page_height * 0.30:
+                        unmatched_header_uris.append(l_uri)
+                        seen_uris.add(norm_uri)
+                if unmatched_header_uris:
+                    uri_line = " | ".join(unmatched_header_uris)
+                    if (
+                        len(rendered_blocks) > 1
+                        and _match_section_heading(rendered_blocks[1].splitlines()[0]) is None
+                    ):
+                        rendered_blocks[1] = f"{rendered_blocks[1]} | {uri_line}"
+                    else:
+                        rendered_blocks[0] = f"{rendered_blocks[0]}\n{uri_line}"
+
+            joined = "\n".join(rendered_blocks)
             if joined:
                 page_texts.append(joined)
     finally:
@@ -771,20 +956,35 @@ def _classify_combined_entry(entry_text: str, categories: list[str]) -> str | No
     has_leadership_office = bool(_LEADERSHIP_STRONG_RE.search(entry_text))
     has_leadership_signal = has_leadership_office or bool(_LEADERSHIP_SIGNAL_RE.search(entry_text))
 
+    has_strong_cert_signal = bool(
+        _CERTIFICATION_STRONG_RE.search(entry_text)
+        or _CERTIFICATION_EXAM_CODE_PATTERN_RE.search(entry_text)
+        or _NPTEL_STRONG_CERT_RE.search(entry_text)
+    )
+    has_achievement_signal = bool(_ACHIEVEMENT_SIGNAL_RE.search(entry_text))
+
     if "certifications" in allowed:
         cert_score = 0
-        if _CERTIFICATION_STRONG_RE.search(entry_text):
+        if has_strong_cert_signal:
             cert_score += 3
         elif _CERTIFICATION_TRAINING_RE.search(entry_text) and not has_leadership_office:
             cert_score += 1
         if _CERTIFICATION_PLATFORM_RE.search(entry_text) and not (
-            has_leadership_office and not _CERTIFICATION_STRONG_RE.search(entry_text)
+            has_leadership_office and not has_strong_cert_signal
         ):
             cert_score += 2
         if cert_score:
             scores["certifications"] = cert_score
+    elif (
+        allowed & {"achievements", "leadership"}
+        and has_strong_cert_signal
+        and not has_achievement_signal
+        and not has_leadership_office
+    ):
+        # Preserve genuine credentials placed under combined Achievements/Leadership headings.
+        scores["certifications"] = 4
 
-    if "achievements" in allowed and _ACHIEVEMENT_SIGNAL_RE.search(entry_text):
+    if "achievements" in allowed and has_achievement_signal:
         scores["achievements"] = 3
 
     if "leadership" in allowed and has_leadership_signal:
@@ -829,7 +1029,7 @@ def _classify_combined_entry(entry_text: str, categories: list[str]) -> str | No
         if (
             {top_cat, ranked[1][0]} == {"leadership", "certifications"}
             and has_leadership_office
-            and not _CERTIFICATION_STRONG_RE.search(entry_text)
+            and not has_strong_cert_signal
         ):
             return "leadership"
         return None
@@ -909,6 +1109,38 @@ def extract_project_title(header_line: str) -> str:
     return cleaned.strip(" -–—:") or header_line.strip()
 
 
+_ACTION_PROSE_CONNECTOR_RE = re.compile(
+    r"\b(?:a|an|the|with|via|using|covering|for|to|of|in|into|through|across|"
+    r"from|and|over|under|against|between|without)\b",
+    re.I,
+)
+
+
+def _looks_like_detached_project_description(
+    line: str, *, next_is_nested_or_meta: bool = False
+) -> bool:
+    """Keep narrative action-verb description paragraphs attached to their project."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if "|" in stripped or _PROJECT_NUMBERED_RE.match(stripped):
+        return False
+    if stripped.endswith("."):
+        return True
+    # Preserve hyphenated product/project titles such as "Built-In Tools Dashboard".
+    if re.match(r"^[A-Za-z]+-", stripped):
+        return False
+    if _ACTION_BULLET_START_RE.match(stripped):
+        if next_is_nested_or_meta and len(stripped.split()) <= 6:
+            return False
+        return bool(
+            _ACTION_PROSE_CONNECTOR_RE.search(stripped)
+            or "," in stripped
+            or len(stripped.split()) >= 7
+        )
+    return False
+
+
 def split_project_blocks(content: str) -> list[list[str]]:
     """Split a Projects section into individual project line blocks without merging projects."""
     blocks: list[list[str]] = []
@@ -930,6 +1162,8 @@ def split_project_blocks(content: str) -> list[list[str]]:
             _BULLET_PREFIX_RE.match(item)
             or _PROJECT_META_LABEL_RE.match(item)
             or _PROJECT_URL_ONLY_RE.match(item)
+            or _looks_like_detached_project_description(item)
+            or len(item.split()) > 8
             for item in lines[1:]
         )
 
@@ -952,12 +1186,16 @@ def split_project_blocks(content: str) -> list[list[str]]:
             and _looks_like_csv_continuation(candidate)
         )
 
-    def _looks_like_project_title(line: str) -> bool:
+    def _looks_like_project_title(
+        line: str, *, next_is_nested_or_meta: bool = False
+    ) -> bool:
         if _PROJECT_META_LABEL_RE.match(line) or _PROJECT_URL_ONLY_RE.match(line):
             return False
         if _PROJECT_DATE_ONLY_RE.match(line):
             return False
-        if line.endswith(".") and "|" not in line and not _PROJECT_NUMBERED_RE.match(line):
+        if _looks_like_detached_project_description(
+            line, next_is_nested_or_meta=next_is_nested_or_meta
+        ):
             return False
         return not (
             len(line.split()) > 16 and "|" not in line and not _PROJECT_NUMBERED_RE.match(line)
@@ -1090,7 +1328,9 @@ def split_project_blocks(content: str) -> list[list[str]]:
                 next_is_nested_or_meta=next_is_nested_or_meta,
                 after_blank=saw_blank,
             )
-            and _looks_like_project_title(line)
+            and _looks_like_project_title(
+                line, next_is_nested_or_meta=next_is_nested_or_meta
+            )
         ) or (first_is_bullet and "|" in line):
             blocks.append(current)
             current = [line]
