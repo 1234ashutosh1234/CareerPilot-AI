@@ -3920,3 +3920,192 @@ async def test_v31_action_like_project_titles_and_periodless_detached_descriptio
     assert [c.chunk_metadata["project_title"] for c in project_chunks] == [
         p.name for p in parsed.projects
     ]
+
+
+@pytest.mark.asyncio
+async def test_v31_experience_descriptions_with_date_ranges_do_not_split_entries() -> None:
+    one_line_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Engineer | Apex Corp | Jan 2024 – Dec 2024",
+            "Migrated 12 services from Jan 2024 to Dec 2024.",
+            "Platform Engineer | Horizon Systems | Jan 2023 – Dec 2023",
+            "Operated billing pipelines during Jan 2023 – Dec 2023",
+        ]
+    )
+    one_line_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(one_line_raw), one_line_raw
+    )
+    assert len(one_line_parsed.experience) == 2
+    assert one_line_parsed.experience[0].company == "Apex Corp"
+    assert one_line_parsed.experience[0].role == "Backend Engineer"
+    assert "Migrated 12 services from Jan 2024 to Dec 2024." in (
+        one_line_parsed.experience[0].description or ""
+    )
+    assert one_line_parsed.experience[1].company == "Horizon Systems"
+    assert "Operated billing pipelines during Jan 2023 – Dec 2023" in (
+        one_line_parsed.experience[1].description or ""
+    )
+
+    multi_line_raw = "\n".join(
+        [
+            "INTERNSHIPS",
+            "Cyber Security Intern (Offline)",
+            "XpertIntern & Cyberous Pvt. Ltd.",
+            "October 2026 to November 2026",
+            "Completed security lab deliverables from October 2026 to November 2026.",
+            "Data Analyst Intern",
+            "Bluestock Fintech",
+            "May 2026 to July 2026",
+            "Analyzed mutual fund NAV datasets during May 2026 – July 2026",
+        ]
+    )
+    multi_line_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(multi_line_raw), multi_line_raw
+    )
+    assert len(multi_line_parsed.internship_experience) == 2
+    assert multi_line_parsed.internship_experience[0].company == "XpertIntern & Cyberous Pvt. Ltd."
+    assert "October 2026 to November 2026" in (
+        multi_line_parsed.internship_experience[0].description or ""
+    )
+    assert multi_line_parsed.internship_experience[1].company == "Bluestock Fintech"
+    assert "May 2026 – July 2026" in (
+        multi_line_parsed.internship_experience[1].description or ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_v31_date_first_multiline_header_and_prose_with_role_keywords() -> None:
+    date_first_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Engineer | Jan 2024 – Dec 2024",
+            "Apex Corp",
+            "Built and maintained backend APIs.",
+        ]
+    )
+    date_first_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(date_first_raw), date_first_raw
+    )
+    assert len(date_first_parsed.experience) == 1
+    item = date_first_parsed.experience[0]
+    assert item.role == "Backend Engineer"
+    assert item.company == "Apex Corp"
+    assert item.start_date == "Jan 2024"
+    assert item.end_date == "Dec 2024"
+    assert "Built and maintained backend APIs." in (item.description or "")
+
+    prose_role_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Platform Engineer | Horizon Systems | Jan 2024 – Dec 2024",
+            "Led engineers, including 4 interns, from Jan 2024 to Dec 2024",
+            "Managed analyst workflows across core microservices.",
+        ]
+    )
+    prose_role_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(prose_role_raw), prose_role_raw
+    )
+    assert len(prose_role_parsed.experience) == 1
+    assert len(prose_role_parsed.internship_experience) == 0
+    assert prose_role_parsed.experience[0].company == "Horizon Systems"
+    assert "Led engineers, including 4 interns, from Jan 2024 to Dec 2024" in (
+        prose_role_parsed.experience[0].description or ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_v31_pipe_with_remote_or_hybrid_preserves_multiline_company_header() -> None:
+    remote_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Engineer | Remote | Jan 2024 – Dec 2024",
+            "Apex Corp",
+            "Built and maintained backend APIs.",
+        ]
+    )
+    remote_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(remote_raw), remote_raw
+    )
+    assert len(remote_parsed.experience) == 1
+    assert remote_parsed.experience[0].role == "Backend Engineer"
+    assert remote_parsed.experience[0].company == "Apex Corp"
+    assert remote_parsed.experience[0].location == "Remote"
+    assert remote_parsed.experience[0].start_date == "Jan 2024"
+    assert remote_parsed.experience[0].end_date == "Dec 2024"
+    assert "Built and maintained backend APIs." in (remote_parsed.experience[0].description or "")
+
+    hybrid_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Platform Engineer | Hybrid | Mar 2023 – Dec 2023",
+            "CloudScale LLC",
+            "Maintained event pipelines from Mar 2023 to Dec 2023.",
+        ]
+    )
+    hybrid_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(hybrid_raw), hybrid_raw
+    )
+    assert len(hybrid_parsed.experience) == 1
+    assert hybrid_parsed.experience[0].role == "Platform Engineer"
+    assert hybrid_parsed.experience[0].company == "CloudScale LLC"
+    assert hybrid_parsed.experience[0].location == "Hybrid"
+    assert "Maintained event pipelines from Mar 2023 to Dec 2023." in (
+        hybrid_parsed.experience[0].description or ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_v31_seniority_dash_suffixes_and_role_company_dash_headers() -> None:
+    from app.agents.resume_intelligence import _has_complete_role_company_header
+
+    assert not _has_complete_role_company_header(
+        "Senior Backend Engineer - II | Remote | Jan 2024 – Dec 2024"
+    )
+    assert not _has_complete_role_company_header(
+        "Software Engineer - Level 2 | Hybrid | Jan 2024 – Dec 2024"
+    )
+    assert not _has_complete_role_company_header(
+        "Data Engineer - L3 | Jan 2024 – Dec 2024"
+    )
+    assert _has_complete_role_company_header("Backend Engineer - Apex Corp | Jan 2024 – Dec 2024")
+    assert _has_complete_role_company_header("Backend Engineer at Apex Corp | Jan 2024 – Dec 2024")
+
+    senior_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Senior Backend Engineer - II | Remote | Jan 2024 – Dec 2024",
+            "Apex Corp",
+            "Built backend APIs.",
+        ]
+    )
+    senior_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(senior_raw), senior_raw
+    )
+    assert len(senior_parsed.experience) == 1
+    item = senior_parsed.experience[0]
+    assert item.role == "Senior Backend Engineer - II"
+    assert item.company == "Apex Corp"
+    assert item.location == "Remote"
+    assert item.start_date == "Jan 2024"
+    assert item.end_date == "Dec 2024"
+    assert "Built backend APIs." in (item.description or "")
+
+    dash_company_raw = "\n".join(
+        [
+            "EXPERIENCE",
+            "Backend Engineer - Apex Corp | Jan 2024 – Dec 2024",
+            "Built backend APIs.",
+            "Backend Engineer at Apex Corp | Jan 2023 – Dec 2023",
+            "Maintained distributed queues.",
+        ]
+    )
+    dash_parsed = await ResumeIntelligenceAgent().extract(
+        split_into_sections(dash_company_raw), dash_company_raw
+    )
+    assert len(dash_parsed.experience) == 2
+    assert dash_parsed.experience[0].role == "Backend Engineer"
+    assert dash_parsed.experience[0].company == "Apex Corp"
+    assert "Built backend APIs." in (dash_parsed.experience[0].description or "")
+    assert dash_parsed.experience[1].role == "Backend Engineer"
+    assert dash_parsed.experience[1].company == "Apex Corp"

@@ -1031,6 +1031,122 @@ def _ends_with_prose_period(line: str) -> bool:
     )
 
 
+_EXP_PROSE_START_RE = re.compile(
+    r"^(?:built|developed|engineered|implemented|designed|created|migrated|"
+    r"automated|optimized|optimised|reduced|increased|improved|added|managed|"
+    r"led|worked|completed|deployed|configured|tested|maintained|refactored|"
+    r"analyzed|analysed|supported|architected|delivered|coordinated|operated)\b",
+    re.I,
+)
+
+
+def _strip_date_span(line: str) -> tuple[str, bool]:
+    _, _, span = _extract_date_range(line)
+    if not span:
+        return line.strip(), False
+    return line.replace(span, "").strip(" ,|-–—()"), True
+
+
+_EMPLOYMENT_META_TAG_RE = re.compile(
+    r"\(?(?:full[\s-]+time|part[\s-]+time|contract|fte|internship)\)?",
+    re.I,
+)
+_SENIORITY_LEVEL_SUFFIX_RE = re.compile(
+    r"^(?:I|II|III|IV|V|VI|VII|VIII|IX|X|"
+    r"junior|jr\.?|senior|sr\.?|lead|staff|principal|associate|"
+    r"L[1-9]|level\s*[1-9]|tier\s*[1-9]|[1-6])$",
+    re.I,
+)
+
+
+def _split_experience_header_segments(
+    header_text: str,
+) -> tuple[str | None, str | None, str | None, list[str]]:
+    start_date: str | None = None
+    end_date: str | None = None
+    location: str | None = None
+    non_meta_segments: list[str] = []
+    for seg in [s.strip() for s in header_text.split("|") if s.strip()]:
+        s_date, e_date, span = _extract_date_range(seg)
+        if span:
+            start_date = start_date or s_date
+            end_date = end_date or e_date
+            seg = seg.replace(span, "").strip(" ,|-–—()")
+        if not seg or _EMPLOYMENT_META_TAG_RE.fullmatch(seg):
+            continue
+        if _looks_like_location(seg):
+            location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
+            continue
+        non_meta_segments.append(seg)
+    return start_date, end_date, location, non_meta_segments
+
+
+def _has_complete_role_company_header(line: str) -> bool:
+    """Return True when a header line already carries both role/company and a date range."""
+    without_date, has_date = _strip_date_span(line)
+    if not has_date or not without_date:
+        return False
+    _, _, _, non_meta_segments = _split_experience_header_segments(line)
+    if "|" in line:
+        if len(non_meta_segments) >= 2:
+            return True
+        if len(non_meta_segments) == 1:
+            without_date = non_meta_segments[0]
+        else:
+            return False
+    if re.search(r"\s+at\s+", without_date, re.I):
+        return True
+    if re.search(r"\s+[-–—]\s+", without_date):
+        dash_parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", without_date) if p.strip()]
+        if len(dash_parts) >= 2 and not _SENIORITY_LEVEL_SUFFIX_RE.fullmatch(dash_parts[-1]):
+            return True
+    if ", " in without_date:
+        left, right = without_date.split(", ", 1)
+        if _EXPERIENCE_ROLE_WORDS_RE.search(left.strip()) and not _looks_like_location(
+            right.strip()
+        ):
+            return True
+    return False
+
+
+def _looks_like_explicit_experience_header_line(line: str) -> bool:
+    """Return True only when line has structural evidence of a role/company header."""
+    if not line or _ends_with_prose_period(line) or _is_date_only_line(line):
+        return False
+    without_date, has_date = _strip_date_span(line)
+    if not without_date:
+        return False
+    if "|" in without_date:
+        return len(without_date.split()) <= 12
+    # Action-verb narrative prose must not become a header even if it contains role keywords.
+    if _EXP_PROSE_START_RE.match(without_date) or (
+        has_date
+        and re.search(
+            r"\b(?:from|during|since|until|through|between|across|while)\s*$",
+            without_date,
+            re.I,
+        )
+    ):
+        return False
+    if re.search(r"\s+[-–—]\s+", without_date):
+        left = re.split(r"\s+[-–—]\s+", without_date, maxsplit=1)[0].strip()
+        return len(left.split()) <= 6
+    if re.search(r"\s+at\s+", without_date, re.I):
+        left = re.split(r"\s+at\s+", without_date, maxsplit=1, flags=re.I)[0].strip()
+        return len(without_date.split()) <= 8 and (
+            has_date or bool(_EXPERIENCE_ROLE_WORDS_RE.search(left))
+        )
+    if (
+        has_date
+        and ", " in without_date
+        and len(without_date.split()) <= 8
+        and not _HEADER_PROSE_CLAUSE_RE.search(without_date)
+    ):
+        left = without_date.split(", ", 1)[0].strip()
+        return bool(_EXPERIENCE_ROLE_WORDS_RE.search(left))
+    return False
+
+
 def _split_experience_blocks(content: str) -> list[list[str]]:
     blocks: list[list[str]] = []
     current: list[str] = []
@@ -1063,16 +1179,13 @@ def _split_experience_blocks(content: str) -> list[list[str]]:
         has_prose_body = any(
             (_ends_with_prose_period(item) or len(item.split()) > 8)
             and not _is_date_only_line(item)
-            for item in current
+            for item in current[1:]
         )
+        line_is_explicit_header = _looks_like_explicit_experience_header_line(line)
         single_line_dated_header = bool(
             len(current) == 1
             and has_dates
-            and (
-                _has_date_range(line)
-                or "|" in line
-                or bool(re.search(r"\s+(?:at|[-–—])\s+", line, re.I))
-            )
+            and line_is_explicit_header
         )
         has_entry_body = (
             has_bullets
@@ -1088,25 +1201,46 @@ def _split_experience_blocks(content: str) -> list[list[str]]:
             next_in_block
             and not _is_bullet_line(next_in_block)
             and not _ends_with_prose_period(line)
+            and not _EXP_PROSE_START_RE.match(line)
+            and not _HEADER_PROSE_CLAUSE_RE.search(line)
+            and not _LOCATION_PROSE_PREFIX_RE.match(line)
             and len(line.split()) <= 8
             and (
-                "|" in next_in_block
-                or bool(re.search(r"\s+[-–—]\s+", next_in_block))
-                or _has_date_range(next_in_block)
+                (
+                    "|" in next_in_block
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                )
+                or (
+                    bool(re.search(r"\s+[-–—]\s+", next_in_block))
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                )
+                or (
+                    _has_date_range(next_in_block)
+                    and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
+                    and len(next_in_block.split()) <= 8
+                )
                 or (
                     bool(second_in_block)
                     and _has_date_range(second_in_block)
+                    and not _ends_with_prose_period(second_in_block)
+                    and not _EXP_PROSE_START_RE.match(second_in_block)
+                    and len(second_in_block.split()) <= 8
                     and not _ends_with_prose_period(next_in_block)
+                    and not _EXP_PROSE_START_RE.match(next_in_block)
                     and len(next_in_block.split()) <= 8
                 )
             )
         )
         short_role_header = bool(
             not _ends_with_prose_period(line)
-            and len(line.split()) <= 8
-            and _EXPERIENCE_ROLE_WORDS_RE.search(line)
+            and not _EXP_PROSE_START_RE.match(line)
             and not _HEADER_PROSE_CLAUSE_RE.search(line)
             and not _LOCATION_PROSE_PREFIX_RE.match(line)
+            and len(line.split()) <= 8
+            and _EXPERIENCE_ROLE_WORDS_RE.search(line)
             and (
                 two_line_header
                 or (
@@ -1122,12 +1256,7 @@ def _split_experience_blocks(content: str) -> list[list[str]]:
             and current
             and has_entry_body
             and (
-                "|" in line
-                or " - " in line
-                or " — " in line
-                or " – " in line
-                or bool(re.search(r"\s+at\s+", line, re.I))
-                or _has_date_range(line)
+                line_is_explicit_header
                 or two_line_header
                 or short_role_header
             )
@@ -1160,18 +1289,24 @@ def _extract_experience(
                 elif not header_lines or (
                     not bullets
                     and len(header_lines) == 1
+                    and not _EXP_PROSE_START_RE.match(line)
                     and (
-                        _has_date_range(line)
+                        _is_date_only_line(line)
                         or "|" in line
                         or _looks_like_location(line)
-                        or (len(line.split()) <= 8 and not _HEADER_PROSE_CLAUSE_RE.search(line))
+                        or (
+                            not _has_complete_role_company_header(header_lines[0])
+                            and len(line.split()) <= 8
+                            and not _HEADER_PROSE_CLAUSE_RE.search(line)
+                        )
                     )
                     and not _ends_with_prose_period(line)
                 ) or (
                     not bullets
                     and 2 <= len(header_lines) <= 3
+                    and not _EXP_PROSE_START_RE.match(line)
                     and (
-                        _has_date_range(line)
+                        _is_date_only_line(line)
                         or "|" in line
                         or _looks_like_location(line)
                     )
@@ -1204,31 +1339,11 @@ def _extract_experience(
             elif not force_internship:
                 employment_type = "full_time"
 
-            start_date: str | None = None
-            end_date: str | None = None
-            location: str | None = None
+            start_date, end_date, location, non_meta_segments = _split_experience_header_segments(
+                header_text
+            )
             role: str | None = None
             company: str = ""
-
-            non_meta_segments: list[str] = []
-            for seg in [s.strip() for s in header_text.split("|") if s.strip()]:
-                s_date, e_date, span = _extract_date_range(seg)
-                if span:
-                    start_date = start_date or s_date
-                    end_date = end_date or e_date
-                    seg = seg.replace(span, "").strip(" ,|-–—()")
-                if not seg:
-                    continue
-                if re.fullmatch(
-                    r"\(?(?:full[\s-]+time|part[\s-]+time|contract|fte|internship)\)?",
-                    seg,
-                    re.I,
-                ):
-                    continue
-                if _looks_like_location(seg):
-                    location = re.sub(r"^location\s*:\s*", "", seg, flags=re.I).strip()
-                    continue
-                non_meta_segments.append(seg)
 
             primary = non_meta_segments[0] if non_meta_segments else block[0]
             if len(non_meta_segments) >= 2:
@@ -1240,8 +1355,14 @@ def _extract_experience(
                             location = extra_seg
                             break
             elif re.search(r"\s+[-–—]\s+", primary):
-                left, right = re.split(r"\s+[-–—]\s+", primary, maxsplit=1)
-                role, company = left.strip(), right.strip()
+                dash_parts = [p.strip() for p in re.split(r"\s+[-–—]\s+", primary) if p.strip()]
+                if len(dash_parts) >= 2 and not _SENIORITY_LEVEL_SUFFIX_RE.fullmatch(
+                    dash_parts[-1]
+                ):
+                    company = dash_parts[-1]
+                    role = " - ".join(dash_parts[:-1]).strip()
+                else:
+                    company = primary
             elif re.search(r"\s+at\s+", primary, re.I):
                 left, right = re.split(r"\s+at\s+", primary, maxsplit=1, flags=re.I)
                 role, company = left.strip(), right.strip()
